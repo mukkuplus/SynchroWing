@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>ローカル動画プレイヤー - SynchroWing</title>
+  <link rel="stylesheet" href="content-style.css" />
+  <style>
+    body {
+      margin: 0;
+      background: #080a0f;
+      color: #eef2f9;
+      font-family: "Segoe UI", "Meiryo", sans-serif;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .top-bar {
+      height: 44px;
+      background: #141824;
+      border-bottom: 1px solid #2b354d;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 16px;
+      font-size: 13px;
+      flex-shrink: 0;
+    }
+    .player-area {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      background: #000;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      max-height: calc(100vh - 44px);
+      object-fit: contain;
+    }
+    .drop-hint {
+      position: absolute;
+      padding: 24px 36px;
+      border: 2px dashed #3b4866;
+      border-radius: 12px;
+      background: rgba(18, 22, 34, 0.85);
+      text-align: center;
+      pointer-events: none;
+    }
+    .btn-pick {
+      background: #4f8cff;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 14px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <header class="top-bar">
+    <div>
+      <strong>📁 SynchroWing ローカル動画プレイヤー</strong>
+      <span id="file-name-label" style="margin-left:12px;color:#9aa5b8;">ファイル未選択</span>
+    </div>
+    <div>
+      <input id="file-input" type="file" accept="video/*,.mp4,.mkv,.webm,.mov,.avi" style="display:none;" />
+      <button id="btn-pick-file" class="btn-pick">📁 動画ファイルを選択 (または画面へドロップ)</button>
+    </div>
+  </header>
+
+  <main id="drop-zone" class="player-area">
+    <div id="drop-hint" class="drop-hint">
+      <h3>🎬 ローカル動画ファイルをここへドラッグ＆ドロップ</h3>
+      <p style="color:#9aa5b8;font-size:12px;">または右上の「動画ファイルを選択」ボタンから開いてください</p>
+    </div>
+    <video id="local-video" controls></video>
+  </main>
+
+  <script src="ocr-engine.js"></script>
+  <script src="local-player.js"></script>
+  <script src="content-script.js"></script>
+</body>
+</html>

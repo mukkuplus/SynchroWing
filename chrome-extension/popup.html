@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>SynchroWing</title>
+  <style>
+    body {
+      width: 380px;
+      margin: 0;
+      padding: 12px;
+      background: #0f131c;
+      color: #eef2f9;
+      font-family: "Segoe UI", "Meiryo", sans-serif;
+      font-size: 12px;
+    }
+    .header-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    h2 {
+      margin: 0;
+      font-size: 14px;
+    }
+    .power-btn {
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      border: 1px solid #00d4aa;
+      background: rgba(0, 212, 170, 0.18);
+      color: #00d4aa;
+      transition: all 0.15s ease;
+    }
+    .power-btn.off {
+      border-color: #ff5c82;
+      background: rgba(255, 92, 130, 0.18);
+      color: #ff8da7;
+    }
+    .card {
+      background: #171c29;
+      border: 1px solid #2b354d;
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      background: #232b3e;
+      color: #eef2f9;
+      border: 1px solid #384564;
+      border-radius: 5px;
+      padding: 5px 9px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      flex: 1;
+      text-align: center;
+    }
+    .btn:hover {
+      background: #2f3a54;
+      border-color: #4f8cff;
+    }
+    .btn-primary {
+      background: #4f8cff;
+      border-color: #4f8cff;
+      color: #fff;
+    }
+    .btn-accent {
+      background: #00d4aa;
+      border-color: #00d4aa;
+      color: #042019;
+    }
+    .btn-streamer.active {
+      background: #ff5c82;
+      border-color: #ff5c82;
+      color: #fff;
+    }
+    .btn-content.active {
+      background: #4f8cff;
+      border-color: #4f8cff;
+      color: #fff;
+    }
+    .status-line {
+      font-family: "Consolas", monospace;
+      font-size: 11px;
+      color: #9ec5ff;
+      background: #0b0e15;
+      padding: 6px 8px;
+      border-radius: 4px;
+    }
+    input[type="text"] {
+      background: #0d1017;
+      color: #fff;
+      border: 1px solid #34405c;
+      border-radius: 4px;
+      padding: 4px 7px;
+      font-size: 11px;
+      flex: 1;
+    }
+    .label {
+      font-size: 11px;
+      color: #9aa5b8;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <div class="header-bar">
+    <h2 style="display:flex;align-items:center;gap:6px;"><img src="icons/icon48.png" alt="" style="width:20px;height:20px;border-radius:4px;" /> SynchroWing</h2>
+    <button id="pop-power-toggle" class="power-btn">🟢 ON (有効)</button>
+  </div>
+
+  <div id="pop-main-controls">
+    <!-- Role Assignment for Current Tab -->
+    <div class="card">
+      <div class="label">1. 現在開いているタブの役割を設定</div>
+      <div class="row">
+        <button id="pop-role-streamer" class="btn btn-streamer">🎙 このタブを配信枠に設定</button>
+        <button id="pop-role-content" class="btn btn-content">🎬 このタブを本編枠に設定</button>
+      </div>
+      <div id="pop-status" class="status-line">配信: 未設定 | 本編: 未設定</div>
+    </div>
+
+    <!-- Layout & Quick Launch -->
+    <div class="card">
+      <div class="label">2. 画面配置 ＆ プラットフォームを開く</div>
+      <div class="row">
+        <button id="pop-side-by-side" class="btn btn-primary">◫ 2ウィンドウ全画面横並び</button>
+        <button id="pop-overlay" class="btn btn-accent">❐ 透過オーバーレイ切替</button>
+        <button id="pop-pip" class="btn">❐ 小窓PiP</button>
+      </div>
+      <div class="row">
+        <button class="btn open-site" data-url="https://www.youtube.com">YouTube</button>
+        <button class="btn open-site" data-url="https://www.amazon.co.jp/gp/video/storefront">Prime Video</button>
+        <button class="btn open-site" data-url="https://animestore.docomo.ne.jp/animestore/tp_pc">dアニメ</button>
+        <button id="pop-open-local" class="btn">📁 ローカル動画</button>
+      </div>
+    </div>
+
+    <!-- Master Controls & ±0.2s Nudge -->
+    <div class="card">
+      <div class="label">3. 一括連動操作 ＆ 0.2秒微調整</div>
+      <div class="row">
+        <button id="pop-back-5" class="btn">◀ -5s</button>
+        <button id="pop-play-pause" class="btn btn-primary">▶ 一括再生 / 一時停止</button>
+        <button id="pop-fwd-5" class="btn">+5s ▶</button>
+      </div>
+      <div class="row">
+        <button class="btn pop-nudge" data-delta="-1.0">-1.0s</button>
+        <button class="btn pop-nudge" data-delta="-0.2" style="border-color:#4f8cff;color:#a8ccff;">-0.2s</button>
+        <button class="btn pop-nudge" data-delta="0.2" style="border-color:#4f8cff;color:#a8ccff;">+0.2s</button>
+        <button class="btn pop-nudge" data-delta="1.0">+1.0s</button>
+      </div>
+    </div>
+
+    <!-- Quick Timer Sync -->
+    <div class="card">
+      <div class="label">4. 配信画面の表示時間 (MM:SS) で本編を同期</div>
+      <div class="row">
+        <input id="pop-timer-input" type="text" placeholder="例: 12:34 または 01:05:20" />
+        <button id="pop-timer-sync" class="btn btn-accent" style="flex:0 0 auto;">⚡ 時間同期</button>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:2px;">
+      <button id="pop-open-manual" class="btn" style="border-color:#00d4aa;color:#a8fff0;">📖 使い方マニュアルを開く</button>
+    </div>
+  </div>
+
+  <script src="ocr-engine.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SynchroWing 操作マニュアル</title>
+  <link rel="icon" type="image/png" href="icons/icon48.png" />
+  <style>
+    :root {
+      --bg: #0b0f1a;
+      --card: #131929;
+      --border: #2a3654;
+      --text: #eef2f9;
+      --muted: #9aa8c7;
+      --blue: #4f8cff;
+      --blue-bg: rgba(37, 99, 235, 0.16);
+      --teal: #00d4aa;
+      --teal-bg: rgba(0, 180, 145, 0.14);
+      --pink: #ff5c82;
+      --purple: #8c5eff;
+      --gold: #fde68a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at top center, #14203d 0%, var(--bg) 52%);
+      color: var(--text);
+      font-family: "Segoe UI", "Meiryo", "Hiragino Sans", sans-serif;
+      line-height: 1.7;
+    }
+    .wrap {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 36px 20px 72px;
+    }
+    .hero {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      background: linear-gradient(135deg, rgba(37, 99, 235, 0.18), rgba(0, 212, 170, 0.14));
+      border: 1.5px solid rgba(147, 197, 253, 0.35);
+      border-radius: 16px;
+      padding: 24px 28px;
+      margin-bottom: 28px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+    }
+    .hero img {
+      width: 72px;
+      height: 72px;
+      border-radius: 16px;
+      flex-shrink: 0;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
+    }
+    .hero h1 {
+      margin: 0 0 6px;
+      font-size: 26px;
+      letter-spacing: 0.02em;
+    }
+    .hero p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14px;
+    }
+    .toc {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 28px;
+    }
+    .toc a {
+      text-decoration: none;
+      color: #dbeafe;
+      background: var(--card);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 700;
+      transition: all 0.14s ease;
+    }
+    .toc a:hover {
+      border-color: var(--teal);
+      color: #ffffff;
+      background: rgba(0, 212, 170, 0.15);
+    }
+    section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px 24px;
+      margin-bottom: 20px;
+    }
+    h2 {
+      margin: 0 0 14px;
+      font-size: 19px;
+      color: #ffffff;
+      border-left: 4px solid var(--teal);
+      padding-left: 12px;
+    }
+    h3 {
+      margin: 18px 0 8px;
+      font-size: 15.5px;
+      color: #bfdbfe;
+    }
+    p, li {
+      font-size: 14px;
+      color: #dce4f5;
+    }
+    ul, ol {
+      padding-left: 22px;
+      margin: 8px 0;
+    }
+    li { margin-bottom: 6px; }
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 14px;
+      margin-top: 12px;
+    }
+    .step-card {
+      background: #0d1220;
+      border: 1px solid #2b3859;
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .step-num {
+      display: inline-block;
+      background: linear-gradient(135deg, var(--blue), var(--teal));
+      color: #04131c;
+      font-weight: 800;
+      font-size: 12px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      margin-bottom: 8px;
+    }
+    .step-card h4 {
+      margin: 0 0 6px;
+      font-size: 15px;
+      color: #ffffff;
+    }
+    .step-card p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .zone-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 14px;
+      margin-top: 12px;
+    }
+    .zone-box {
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .zone-blue {
+      background: var(--blue-bg);
+      border: 1.5px solid rgba(79, 140, 255, 0.6);
+      border-left: 4px solid var(--blue);
+    }
+    .zone-teal {
+      background: var(--teal-bg);
+      border: 1.5px solid rgba(0, 212, 170, 0.6);
+      border-left: 4px solid var(--teal);
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 800;
+      vertical-align: middle;
+    }
+    .badge-blue { background: rgba(79, 140, 255, 0.28); color: #dbeafe; }
+    .badge-teal { background: rgba(0, 212, 170, 0.24); color: #ccfbf1; }
+    .badge-streamer { background: #d92b48; color: #fff; }
+    .badge-content { background: #6f42e5; color: #fff; }
+    .kbd {
+      display: inline-block;
+      font-family: "Consolas", monospace;
+      font-size: 12.5px;
+      font-weight: 700;
+      background: #1c2438;
+      border: 1px solid #4a5a82;
+      border-radius: 5px;
+      padding: 1px 7px;
+      color: #f8fafc;
+    }
+    .tip {
+      background: rgba(253, 230, 138, 0.08);
+      border: 1px solid rgba(253, 230, 138, 0.35);
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin-top: 12px;
+      font-size: 13.5px;
+      color: #fef3c7;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 10px;
+      font-size: 13.5px;
+    }
+    th, td {
+      border: 1px solid #2b3859;
+      padding: 9px 12px;
+      text-align: left;
+    }
+    th {
+      background: #0e1424;
+      color: #bfdbfe;
+    }
+    footer {
+      text-align: center;
+      color: var(--muted);
+      font-size: 12.5px;
+      margin-top: 28px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="hero">
+      <img src="icons/icon128.png" alt="SynchroWing アイコン" />
+      <div>
+        <h1>SynchroWing（シンクロウィング）操作マニュアル</h1>
+        <p>左右の翼（配信とアニメ・映画本編）をぴったり揃えて楽しむ、同時視聴コントローラーの使い方ガイドです。</p>
+      </div>
+    </header>
+
+    <nav class="toc">
+      <a href="#quickstart">1. 基本の3ステップ</a>
+      <a href="#zones">2. 青と緑のボタンの違い</a>
+      <a href="#ocr">3. OCRタイマー自動同期</a>
+      <a href="#layouts">4. 2画面・オーバーレイ・コメント</a>
+      <a href="#services">5. dアニメ・ローカル動画</a>
+      <a href="#shortcuts">6. ショートカット＆FAQ</a>
+      <a href="#privacy">7. プライバシー</a>
+    </nav>
+
+    <section id="quickstart">
+      <h2>1. 基本の3ステップ（はじめての使い方）</h2>
+      <p>対応サイト：<strong>YouTube</strong>（生配信・アーカイブ）、<strong>Amazon Prime Video</strong>、<strong>dアニメストア</strong>、<strong>PC内のローカル動画</strong></p>
+      <div class="steps">
+        <div class="step-card">
+          <span class="step-num">STEP 1</span>
+          <h4>配信枠と本編枠を指定</h4>
+          <p>ツールバーの SynchroWing アイコン（または画面内パネルの「⚙設定」）から、配信タブを <span class="badge badge-streamer">🎙 配信枠</span>、アニメ・映画タブを <span class="badge badge-content">🎬 本編枠</span> に設定します。</p>
+        </div>
+        <div class="step-card">
+          <span class="step-num">STEP 2</span>
+          <h4>タイミングを同期する</h4>
+          <p>配信画面のタイマーを <strong>🎯OCR枠</strong> で自動読み取りするか、<strong>📌 今のズレを基準に記憶</strong> を押して連動同期を ON にします。</p>
+        </div>
+        <div class="step-card">
+          <span class="step-num">STEP 3</span>
+          <h4>一緒に再生・シーク！</h4>
+          <p>片方を再生・停止・シークするともう片方も自動で連動します。お好みで <strong>2画面</strong> や <strong>透過オーバーレイ＋コメント表示</strong> で視聴できます。</p>
+        </div>
+      </div>
+      <div class="tip">
+        💡 パネルの <strong>「移動」ボタン（天使の羽アイコン）</strong> をドラッグすると、画面の好きな位置へ自由に動かせます。<strong>「📏縦へ / 📐横」</strong> で縦バー（左右の黒帯向け）・横バー・全設定を切り替えられます。
+      </div>
+    </section>
+
+    <section id="zones">
+      <h2>2. 青ゾーン（両方シーク）と緑ゾーン（ズレ調整）の違い</h2>
+      <p>操作に迷わないよう、パネルは <strong>色と枠線</strong> で明確に分かれています。</p>
+      <div class="zone-grid">
+        <div class="zone-box zone-blue">
+          <span class="badge badge-blue">⏯ 両方シーク（青）</span>
+          <p><strong>配信と本編の両方を同時に動かします。</strong></p>
+          <ul>
+            <li><strong>▶ 両方を再生 / ⏸ 一時停止</strong>：2つの動画を同時に操作</li>
+            <li><strong>⏪1m / ◀5s / 5s▶ / 1m⏩</strong>：配信と本編を一緒に前後に移動</li>
+          </ul>
+        </div>
+        <div class="zone-box zone-teal">
+          <span class="badge badge-teal">🎛 ズレ調整（緑）</span>
+          <p><strong>本編のタイミング（ズレ幅）だけを微調整します。</strong></p>
+          <ul>
+            <li><strong>-1.0 / -0.2 / +0.2 / +1.0</strong>：本編だけを指定秒数ずらして再同期</li>
+            <li><strong>±0.0s 表示をクリック</strong>：<code>+28:30</code> や <code>-10:30</code>、<code>10.5</code>（小数秒）などを手入力可能</li>
+            <li><strong>🔄再同期</strong>：記憶しているズレ幅に合わせて本編を即座に同期</li>
+          </ul>
+        </div>
+      </div>
+      <div class="tip">
+        📌 <strong>手入力したズレ幅は固定保持されます：</strong> 配信サイトごとの冒頭ロゴやカット差を調整したズレ幅は、シークや <code>00:00:00</code> 待機をしてもリセットされません（配信枠・本編枠を切り替えたときのみリセットされます）。
+      </div>
+    </section>
+
+    <section id="ocr">
+      <h2>3. 画面タイマー OCR 自動検出＆ 00:00:00 待機モード</h2>
+      <ol>
+        <li>配信タブ側で <strong>🎯OCR枠</strong> ボタンを押すと、配信画面上のタイマー（例：<code>00:12:34</code>）を自動で検出して枠を表示します。</li>
+        <li>枠が合っていれば <strong>「✓ この枠で同期する」</strong> をクリック（ズレていれば <strong>「✏️ 手動で囲み直す」</strong> でドラッグ指定）。</li>
+        <li>配信者のタイマーが <code>00:00:00</code> やマイナス秒（<code>00:00:-03</code> 等）で待機中の場合は自動で <strong>「00待機モード」</strong> に入り、カウントが <code>00:00:01</code> へ進んだ瞬間に本編を自動でスタート＆再検証します。</li>
+      </ol>
+    </section>
+
+    <section id="layouts">
+      <h2>4. 2画面・透過オーバーレイ・YouTubeコメント表示</h2>
+      <ul>
+        <li><strong>◫ 2画面</strong>：配信タブと本編タブをモニター左右に自動で並べて表示します。</li>
+        <li><strong>❐ PiP</strong>：配信映像を最前面の小窓（ピクチャーインピクチャー）で表示します。</li>
+        <li><strong>❐ 重ね（透過オーバーレイ）</strong>：本編画面の上に配信映像を半透明の小窓として重ねて表示します（全画面表示にも対応）。ヘッダーで透明度・配信側音量・拡大表示・ドラッグ移動、右下角でリサイズができます。</li>
+        <li><strong>💬 コメント（YouTube ライブチャット独立表示）</strong>：透過オーバーレイウインドウの<strong>右下にある「💬 コメント」ボタン</strong>を押すと、配信映像とは<strong>独立した透過コメントウインドウ</strong>が開きます。
+          <ul>
+            <li>生配信のライブチャットおよびアーカイブのチャットリプレイに対応（アバター・絵文字/スタンプ・スパチャ色分け対応）。</li>
+            <li>配信映像オーバーレイを閉じても、コメントウインドウは独立して開いたまま残ります（個別の ✕ で閉じられます）。</li>
+          </ul>
+        </li>
+      </ul>
+    </section>
+
+    <section id="services">
+      <h2>5. dアニメストア・ローカル動画の使い方</h2>
+      <h3>🎬 dアニメストア（別ウィンドウ再生）</h3>
+      <p>dアニメストアで再生ウィンドウが開くと、画面中央に <strong>「このウィンドウを本編枠に設定しますか？」</strong> の確認ポップアップが自動表示されます。「本編枠に設定する」を押すだけで簡単に登録できます。</p>
+      <h3>📁 PC内のローカル動画</h3>
+      <p>フル設定画面またはツールバーのポップアップから <strong>「📁 ローカル動画」</strong> を開き、動画ファイル（mp4 / mkv / webm 等）をドラッグ＆ドロップしてください。Chrome の制限を受けずに透過オーバーレイや正確な同期が利用できます。</p>
+    </section>
+
+    <section id="shortcuts">
+      <h2>6. ショートカットキー＆よくある質問（FAQ）</h2>
+      <table>
+        <thead>
+          <tr><th>ショートカット</th><th>動作</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="kbd">Alt</span> + <span class="kbd">←</span></td><td>本編を 0.2 秒遅らせる（微調整）</td></tr>
+          <tr><td><span class="kbd">Alt</span> + <span class="kbd">→</span></td><td>本編を 0.2 秒早める（微調整）</td></tr>
+          <tr><td><span class="kbd">Alt</span> + <span class="kbd">H</span></td><td>操作パネルをワンタッチで隠す／再表示</td></tr>
+          <tr><td><span class="kbd">Esc</span></td><td>OCR枠選択モードや確認ポップアップをキャンセル</td></tr>
+        </tbody>
+      </table>
+
+      <h3>Q. YouTube のコメントが表示されないときは？</h3>
+      <p>配信側の YouTube タブでライブチャット（またはチャットリプレイ）に対応した動画を開いているか確認してください。チャット欄が折りたたまれている場合は自動で展開を試みますが、開かない場合は YouTube 側でチャット欄を一度開いてください。</p>
+
+      <h3>Q. 広告が入ったときはどうなりますか？</h3>
+      <p>YouTube や Amazon Prime Video の広告を自動検知します。アーカイブ視聴時はもう片方を自動で一時停止して待機し、ライブ配信時は広告終了後に自動で時間追いつきを行います（⚙設定から切替可能）。</p>
+    </section>
+
+    <section id="privacy">
+      <h2>7. プライバシーと安全性</h2>
+      <p>SynchroWing はすべての同期処理・タイマー OCR・チャット表示を <strong>お使いのパソコン内（ブラウザ内）のみで完結</strong> して実行します。視聴履歴や個人情報、動画映像を外部サーバーへ送信することは一切ありません。</p>
+    </section>
+
+    <footer>
+      SynchroWing — 左右の翼を揃えて、最高の同時視聴を。
+    </footer>
+  </div>
+</body>
+</html>

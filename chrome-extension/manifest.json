@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "SynchroWing - 同時視聴コントローラー",
-  "version": "2.0.0",
-  "description": "YouTube・Amazon Prime Video・dアニメストア・ローカル動画の同時視聴（横並び・透過オーバーレイ・チャット表示・OCRタイマー同期・0.2秒微調整・広告自動制御）",
+  "version": "2.1.2",
+  "description": "YouTube・Amazon Prime Video・dアニメストア・ローカル動画の同時視聴（横並び・透過オーバーレイ・チャット閲覧＆送信・OCRタイマー同期・0.2秒微調整・広告自動制御）",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",

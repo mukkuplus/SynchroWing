@@ -39,17 +39,31 @@ const sessionState = {
   },
 
   lastAutoSeekMs: 0,
+  lastStreamerAutoSeekMs: 0,
   lastContentAutoSeekMs: 0,
+  lastStreamerAutoSeekTarget: null,
+  lastContentAutoSeekTarget: null,
   lastStreamerReportAtMs: 0,
+  lastContentReportAtMs: 0,
+  postSeekSettleUntilMs: 0,
+  postSeekSettleCount: 0,
+  sustainedDriftCount: 0,
+  sustainedDriftDir: 0,
+  lastDriftSampleAtMs: 0,
+  lastEpisodeSwitchAtMs: 0,
+  lastSyncLockAtMs: 0,
   lastAdEndMs: 0,
   ignoreStreamerPauseUntilMs: 0,
   ignoreContentPauseUntilMs: 0,
   prevStreamerPaused: true,
   prevContentPaused: true,
   prevStreamerTime: 0,
+  lastTrackedStreamerTime: null,
+  lastTrackedStreamerAtMs: 0,
   prevContentUrl: '',
   prevContentTitle: '',
   prevContentTime: 0,
+  prevContentDuration: 0,
   lastTrackedContentTime: null,
   lastTrackedContentAtMs: 0,
   episodeChangedNotice: false,
@@ -98,6 +112,7 @@ function persistSessionState() {
         targetOffsetSeconds: sessionState.targetOffsetSeconds,
         cumulativeNudge: sessionState.cumulativeNudge,
         waitingForPositiveContentStart: sessionState.waitingForPositiveContentStart,
+        episodeChangedNotice: Boolean(sessionState.episodeChangedNotice),
         streamerMediaKey: sessionState.streamerMediaKey,
         contentSiteKey: sessionState.contentSiteKey,
         adHandlingMode: sessionState.adHandlingMode,
@@ -126,6 +141,8 @@ function updateToolbarBadge() {
 function resetFixedNudgeForRoleChange() {
   sessionState.cumulativeNudge = 0;
   sessionState.waitingForPositiveContentStart = false;
+  sessionState.sustainedDriftCount = 0;
+  sessionState.sustainedDriftDir = 0;
 }
 
 function clearRoleSlot(role, unlockSync = true) {
@@ -133,15 +150,31 @@ function clearRoleSlot(role, unlockSync = true) {
     sessionState.streamerTabId = null;
     sessionState.streamerMediaKey = '';
     sessionState.prevStreamerTime = 0;
+    sessionState.lastTrackedStreamerTime = null;
+    sessionState.lastTrackedStreamerAtMs = 0;
+    sessionState.lastStreamerAutoSeekTarget = null;
     sessionState.streamer.hasVideo = false;
+    sessionState.streamer.isLive = false;
+    sessionState.streamer.isAdPlaying = false;
+    sessionState.streamer.paused = true;
+    sessionState.streamer.smoothAdjusting = false;
+    sessionState.streamer.duration = 0;
   } else if (role === 'content') {
     sessionState.contentTabId = null;
     sessionState.contentSiteKey = '';
     sessionState.prevContentUrl = '';
     sessionState.prevContentTitle = '';
     sessionState.prevContentTime = 0;
+    sessionState.prevContentDuration = 0;
     sessionState.lastTrackedContentTime = null;
+    sessionState.lastContentAutoSeekTarget = null;
     sessionState.content.hasVideo = false;
+    sessionState.content.isLive = false;
+    sessionState.content.isAdPlaying = false;
+    sessionState.content.paused = true;
+    sessionState.content.ended = false;
+    sessionState.content.smoothAdjusting = false;
+    sessionState.content.duration = 0;
   }
   if (unlockSync) {
     sessionState.syncLocked = false;
@@ -358,6 +391,9 @@ chrome.storage.local.get(['wps_enabled', 'wps_persisted'], (res) => {
     if (typeof p.waitingForPositiveContentStart === 'boolean') {
       sessionState.waitingForPositiveContentStart = p.waitingForPositiveContentStart;
     }
+    if (typeof p.episodeChangedNotice === 'boolean') {
+      sessionState.episodeChangedNotice = p.episodeChangedNotice;
+    }
     if (typeof p.streamerMediaKey === 'string') sessionState.streamerMediaKey = p.streamerMediaKey;
     if (typeof p.contentSiteKey === 'string') sessionState.contentSiteKey = p.contentSiteKey;
     if (p.adHandlingMode) sessionState.adHandlingMode = p.adHandlingMode;
@@ -407,6 +443,26 @@ function sendCommandToRole(role, cmd) {
     }
   }
 
+  const isSeekCmd =
+    cmd.action === 'seek' ||
+    cmd.action === 'seekAndPlay' ||
+    cmd.action === 'pauseAndSeek' ||
+    cmd.action === 'seekRelative';
+  if (isSeekCmd) {
+    let targetPos = null;
+    if (typeof cmd.time === 'number' && Number.isFinite(cmd.time)) {
+      targetPos = Math.max(0, cmd.time);
+    } else if (cmd.action === 'seekRelative' && typeof cmd.delta === 'number' && Number.isFinite(cmd.delta)) {
+      const curBase = role === 'streamer' ? (sessionState.streamer.currentTime || 0) : (sessionState.content.currentTime || 0);
+      targetPos = Math.max(0, curBase + cmd.delta);
+    }
+    if (role === 'streamer') {
+      sessionState.lastStreamerAutoSeekTarget = targetPos;
+    } else if (role === 'content') {
+      sessionState.lastContentAutoSeekTarget = targetPos;
+    }
+  }
+
   chrome.tabs.sendMessage(tabId, { type: 'player:command', command: cmd }).catch(() => {
     // If tab no longer exists, clear stale tabId
     if (role === 'streamer' && sessionState.streamerTabId === tabId) sessionState.streamerTabId = null;
@@ -442,10 +498,13 @@ function broadcastSessionToActiveTabs() {
 }
 
 function getPublicSessionSnapshot() {
-  const expectedContentTime = sessionState.streamer.currentTime + sessionState.targetOffsetSeconds;
-  const drift = sessionState.content.currentTime - expectedContentTime;
+  const nowSnap = Date.now();
+  const estStreamer = getEstimatedStreamerTime(nowSnap);
+  const estContent = getEstimatedContentTime(nowSnap);
+  const expectedContentTime = estStreamer + sessionState.targetOffsetSeconds;
+  const drift = estContent - expectedContentTime;
   const adElapsed = sessionState.adSession.active
-    ? Math.max(0, (Date.now() - sessionState.adSession.startedAtMs) / 1000)
+    ? Math.max(0, (nowSnap - sessionState.adSession.startedAtMs) / 1000)
     : 0;
 
   return {
@@ -491,11 +550,40 @@ function getEstimatedStreamerTime(now = Date.now()) {
   if (!s.hasVideo || s.paused || s.buffering || !sessionState.lastStreamerReportAtMs) {
     return base;
   }
-  const ageSec = Math.max(0, Math.min(0.6, (now - sessionState.lastStreamerReportAtMs) / 1000));
+  const ageSec = Math.max(0, Math.min(1.2, (now - sessionState.lastStreamerReportAtMs) / 1000));
   return base + ageSec * (s.playbackRate || 1);
 }
 
-function alignContentToStreamerNow(alsoPlay = false) {
+function getEstimatedContentTime(now = Date.now()) {
+  const c = sessionState.content;
+  const base = Number(c.currentTime) || 0;
+  if (!c.hasVideo || c.paused || c.buffering || !sessionState.lastContentReportAtMs) {
+    return base;
+  }
+  const ageSec = Math.max(0, Math.min(1.2, (now - sessionState.lastContentReportAtMs) / 1000));
+  return base + ageSec * (c.playbackRate || 1);
+}
+
+function areBothReportsFresh(now = Date.now(), maxAgeMs = 650) {
+  if (!sessionState.lastStreamerReportAtMs || !sessionState.lastContentReportAtMs) return false;
+  return (
+    now - sessionState.lastStreamerReportAtMs <= maxAgeMs &&
+    now - sessionState.lastContentReportAtMs <= maxAgeMs
+  );
+}
+
+function armPostSeekSettle(now = Date.now()) {
+  sessionState.postSeekSettleUntilMs = now + 7000;
+  sessionState.postSeekSettleCount = 0;
+  sessionState.sustainedDriftCount = 0;
+  sessionState.sustainedDriftDir = 0;
+}
+
+function isArchiveSyncMode(s = sessionState.streamer) {
+  return Boolean(s && (s.platform === 'local' || (!s.isLive && sessionState.adHandlingMode !== 'catch-up')));
+}
+
+function alignContentToStreamerNow(alsoPlay = false, seekThreshold = 0.45) {
   const s = sessionState.streamer;
   const c = sessionState.content;
   if (!sessionState.contentTabId) return;
@@ -514,16 +602,49 @@ function alignContentToStreamerNow(alsoPlay = false) {
 
   sessionState.waitingForPositiveContentStart = false;
   const expectedContent = rawExpected;
-  const drift = c.currentTime - expectedContent;
+  const drift = getEstimatedContentTime(nowAlign) - expectedContent;
 
   if (alsoPlay) {
-    if (Math.abs(drift) > 0.25) {
+    if (Math.abs(drift) > seekThreshold) {
+      armPostSeekSettle(nowAlign);
       sendCommandToRole('content', { action: 'seekAndPlay', time: expectedContent });
     } else {
       sendCommandToRole('content', { action: 'play' });
     }
-  } else if (Math.abs(drift) > 0.25) {
+  } else if (Math.abs(drift) > seekThreshold) {
+    armPostSeekSettle(nowAlign);
     sendCommandToRole('content', { action: 'seek', time: expectedContent });
+  }
+}
+
+function alignStreamerToContentNow(alsoPlay = false, seekThreshold = 0.45) {
+  const s = sessionState.streamer;
+  const c = sessionState.content;
+  if (!sessionState.streamerTabId) return;
+
+  const nowAlign = Date.now();
+  const rawExpectedStreamer = getEstimatedContentTime(nowAlign) - sessionState.targetOffsetSeconds;
+  const maxStreamer = s.duration > 0 ? Math.max(0, s.duration - 0.5) : Infinity;
+  const targetStreamer = Math.max(0, Math.min(maxStreamer, rawExpectedStreamer));
+
+  sessionState.lastAutoSeekMs = nowAlign;
+  sessionState.lastStreamerAutoSeekMs = nowAlign;
+  sessionState.waitingForPositiveContentStart = false;
+
+  const drift = targetStreamer - getEstimatedStreamerTime(nowAlign);
+
+  if (alsoPlay) {
+    if (Math.abs(drift) > seekThreshold) {
+      armPostSeekSettle(nowAlign);
+      sendCommandToRole('streamer', { action: 'seekAndPlay', time: targetStreamer });
+      sessionState.ignoreStreamerPauseUntilMs = nowAlign + 1500;
+    } else {
+      sendCommandToRole('streamer', { action: 'play' });
+    }
+    sessionState.prevStreamerPaused = false;
+  } else if (Math.abs(drift) > seekThreshold) {
+    armPostSeekSettle(nowAlign);
+    sendCommandToRole('streamer', { action: 'seek', time: targetStreamer });
   }
 }
 
@@ -533,32 +654,61 @@ function releaseSyncForNextEpisode() {
   sessionState.waitingForPositiveContentStart = false;
   sessionState.adSession.active = false;
   sessionState.episodeChangedNotice = true;
+  sessionState.sustainedDriftCount = 0;
+  sessionState.sustainedDriftDir = 0;
   sessionState.lastAutoSeekMs = Date.now();
   persistSessionState();
 }
 
-function checkEpisodeTransition(updatedRole, s, c) {
-  if (!c || !c.hasVideo) return;
+function checkEpisodeTransition(updatedRole, s, c, suppressAfterAd = false) {
+  if (!c || !c.hasVideo) {
+    if (
+      updatedRole === 'content' &&
+      !suppressAfterAd &&
+      sessionState.syncLocked &&
+      sessionState.prevContentDuration > 60 &&
+      sessionState.prevContentTime >= sessionState.prevContentDuration - 15
+    ) {
+      sessionState.lastEpisodeSwitchAtMs = Date.now();
+      releaseSyncForNextEpisode();
+    }
+    return;
+  }
 
   if (updatedRole === 'content') {
     const now = Date.now();
     const recentlyAutoSeekedContent = now - sessionState.lastContentAutoSeekMs < 3500;
-    const isStreamerSeekable = s && (s.platform === 'local' || (!s.isLive && sessionState.adHandlingMode !== 'catch-up'));
+    const isStreamerSeekable = isArchiveSyncMode(s);
     const urlChanged = Boolean(sessionState.prevContentUrl && c.url && c.url !== sessionState.prevContentUrl);
-    const titleChanged = Boolean(
-      sessionState.prevContentTitle && c.title && c.title !== sessionState.prevContentTitle
-    );
+    // Ignore delayed SPA document.title updates while playing a newly started episode
+    const titleChanged =
+      !suppressAfterAd &&
+      !urlChanged &&
+      (c.currentTime || 0) < 30 &&
+      now - sessionState.lastEpisodeSwitchAtMs > 12000 &&
+      now - sessionState.lastSyncLockAtMs > 8000 &&
+      Boolean(sessionState.prevContentTitle && c.title && c.title !== sessionState.prevContentTitle);
     const timeResetToStart =
+      !suppressAfterAd &&
       !recentlyAutoSeekedContent &&
       !sessionState.waitingForPositiveContentStart &&
       sessionState.prevContentTime > 300 &&
       c.currentTime >= 0 &&
       c.currentTime < 20 &&
       (c.duration <= 0 || sessionState.prevContentTime >= c.duration - 240);
+    const episodeEnded =
+      !suppressAfterAd &&
+      !recentlyAutoSeekedContent &&
+      !sessionState.waitingForPositiveContentStart &&
+      sessionState.syncLocked &&
+      c.duration > 60 &&
+      (Boolean(c.ended) ||
+        (Boolean(c.paused) && (c.currentTime || 0) >= c.duration - 4.5));
 
     // Also check streamer vs content mismatch: only when streamer is non-seekable live so negative nudge/seek on local never falsely triggers next episode
     const expectedContent = s && s.hasVideo ? s.currentTime + sessionState.targetOffsetSeconds : 0;
     const largeStartMismatch =
+      !suppressAfterAd &&
       !recentlyAutoSeekedContent &&
       !sessionState.waitingForPositiveContentStart &&
       !isStreamerSeekable &&
@@ -567,17 +717,20 @@ function checkEpisodeTransition(updatedRole, s, c) {
       expectedContent > 300;
 
     const nextWaitPos = Math.max(0, Number(sessionState.cumulativeNudge) || 0);
-    const episodeSwitched = urlChanged || titleChanged || timeResetToStart || largeStartMismatch;
+    const episodeSwitched = urlChanged || titleChanged || timeResetToStart || episodeEnded || largeStartMismatch;
     if (episodeSwitched) {
+      sessionState.lastEpisodeSwitchAtMs = now;
       if (sessionState.syncLocked) {
         releaseSyncForNextEpisode();
       } else {
         sessionState.waitingForPositiveContentStart = false;
-        sessionState.episodeChangedNotice = true;
+        if (!sessionState.ocrWaitingForStart) {
+          sessionState.episodeChangedNotice = true;
+        }
         persistSessionState();
       }
-      // Pause next episode at 0:00 (or positive fixed nudge offset) and hold for 3.5s so auto-next-episode players don't play ahead
-      if ((c.currentTime || 0) < Math.max(60, nextWaitPos + 30)) {
+      // Pause next episode at 0:00 (or positive fixed nudge offset) and hold for 3.5s (never rewind if still on previous episode's end screen!)
+      if (!episodeEnded && (c.currentTime || 0) < Math.max(60, nextWaitPos + 30)) {
         sessionState.nextEpisodeHoldUntilMs = now + 3500;
         sessionState.prevContentPaused = true;
         sessionState.lastAutoSeekMs = now;
@@ -586,7 +739,7 @@ function checkEpisodeTransition(updatedRole, s, c) {
       }
     } else if (
       now < sessionState.nextEpisodeHoldUntilMs &&
-      sessionState.episodeChangedNotice &&
+      (sessionState.episodeChangedNotice || sessionState.ocrWaitingForStart) &&
       !sessionState.syncLocked &&
       !c.paused &&
       (c.currentTime || 0) < nextWaitPos + 20
@@ -601,21 +754,28 @@ function checkEpisodeTransition(updatedRole, s, c) {
     if (c.url) sessionState.prevContentUrl = c.url;
     if (c.title) sessionState.prevContentTitle = c.title;
     sessionState.prevContentTime = Number(c.currentTime) || 0;
+    if (c.duration > 0) sessionState.prevContentDuration = Number(c.duration) || 0;
   }
 
   if (updatedRole === 'streamer' && s && s.hasVideo) {
     const expectedContent = s.currentTime + sessionState.targetOffsetSeconds;
     const streamerSeekDelta = s.currentTime - sessionState.prevStreamerTime;
 
-    if (sessionState.syncLocked && c.duration > 180) {
+    if (!suppressAfterAd && sessionState.syncLocked && c.duration > 180) {
       const nowEp = Date.now();
-      // Case A: Streamer time + old offset exceeds current episode's duration (entered next episode's part!)
-      const exceededEpisodeDuration = expectedContent >= c.duration - 5;
-      // Case B: User manually scrubbed streamer forward/backward by > 15 min (never trigger on system-mirrored seek!)
+      // Case A: Content ended cleanly OR Streamer time + old offset exceeded episode duration
+      const exceededEpisodeDuration =
+        Boolean(c.ended) ||
+        expectedContent >= c.duration + 1.5;
+      // Case B: User manually scrubbed streamer backward out of current episode by > 15 min (never trigger on in-episode seeks or system-mirrored seeks!)
       const largeEpisodeJump =
-        nowEp - sessionState.lastAutoSeekMs > 2500 && Math.abs(streamerSeekDelta) > 900;
+        nowEp - sessionState.lastAutoSeekMs > 2500 &&
+        nowEp - sessionState.lastStreamerAutoSeekMs > 2500 &&
+        expectedContent < -60 &&
+        Math.abs(streamerSeekDelta) > 900;
 
       if (exceededEpisodeDuration || largeEpisodeJump) {
+        sessionState.lastEpisodeSwitchAtMs = nowEp;
         releaseSyncForNextEpisode();
       }
     }
@@ -631,9 +791,9 @@ function evaluateAdAndSync(updatedRole) {
   const anyAd = Boolean(s.isAdPlaying || c.isAdPlaying);
   const now = Date.now();
 
-  // Never run episode transition detection during an active ad session or within 5s after ad ends
-  if (!anyAd && !sessionState.adSession.active && now - sessionState.lastAdEndMs > 5000) {
-    checkEpisodeTransition(updatedRole, s, c);
+  // Never run time-based episode transition detection during an active ad session or within 5s after ad ends (explicit URL change is still detected)
+  if (!anyAd && !sessionState.adSession.active) {
+    checkEpisodeTransition(updatedRole, s, c, now - sessionState.lastAdEndMs <= 5000);
   }
   if (sessionState.ocrWaitingForStart) return;
 
@@ -721,6 +881,7 @@ function evaluateAdAndSync(updatedRole) {
             sessionState.prevContentPaused = false;
           }
           if (Math.abs(s.currentTime - (adSess.streamerTimeAtStart || 0)) > 1.0 && safeStreamer < (s.duration || 999999)) {
+            sessionState.lastStreamerAutoSeekMs = now;
             sendCommandToRole('streamer', { action: 'seekAndPlay', time: safeStreamer });
           } else {
             sendCommandToRole('streamer', { action: 'play' });
@@ -739,25 +900,33 @@ function evaluateAdAndSync(updatedRole) {
 
           const streamerDrift = Math.abs(s.currentTime - targetStreamerTime);
           if (streamerDrift > 1.0 && targetStreamerTime < (s.duration || 999999)) {
+            sessionState.lastStreamerAutoSeekMs = now;
             sendCommandToRole('streamer', { action: 'seekAndPlay', time: targetStreamerTime });
           } else {
             sendCommandToRole('streamer', { action: 'play' });
           }
         }
       } else {
-        sendCommandToRole(otherSide, { action: 'play' });
-        if (adSide === 'streamer') {
-          sendCommandToRole('streamer', { action: 'play' });
-          if (sessionState.syncLocked) {
-            alignContentToStreamerNow(true);
+        if (adSide === 'streamer' && sessionState.syncLocked && isArchiveSyncMode(s) && s.hasVideo && c.hasVideo) {
+          sendCommandToRole('content', { action: 'play' });
+          alignStreamerToContentNow(true);
+        } else {
+          sendCommandToRole(otherSide, { action: 'play' });
+          if (adSide === 'streamer') {
+            sendCommandToRole('streamer', { action: 'play' });
+            if (sessionState.syncLocked) {
+              alignContentToStreamerNow(true);
+            }
           }
         }
       }
     } else {
       // Pattern B: catch-up (Live Stream mode - never rewind streamer; catch content up to streamer!)
       if (adSide === 'streamer' && s.isLive) {
+        sessionState.lastStreamerAutoSeekMs = now;
         sendCommandToRole('streamer', { action: 'jumpToLiveEdge' });
       } else if (adSide === 'streamer') {
+        sessionState.lastStreamerAutoSeekMs = now;
         sendCommandToRole('streamer', { action: 'seekAndPlay', time: adSess.streamerTimeAtStart + elapsedAdSec });
       } else if (adSide === 'content' && sessionState.syncLocked) {
         alignContentToStreamerNow(true);
@@ -768,7 +937,7 @@ function evaluateAdAndSync(updatedRole) {
 
   // ================= 3. Automatic Play/Pause Mirroring & Drift Recovery when Sync Locked =================
   if (sessionState.syncLocked && s.hasVideo && c.hasVideo) {
-    const rawExpected = s.currentTime + sessionState.targetOffsetSeconds;
+    const rawExpected = getEstimatedStreamerTime(now) + sessionState.targetOffsetSeconds;
 
     if (sessionState.waitingForPositiveContentStart) {
       if (updatedRole === 'streamer') {
@@ -777,6 +946,7 @@ function evaluateAdAndSync(updatedRole) {
           sessionState.waitingForPositiveContentStart = false;
           sessionState.lastAutoSeekMs = now;
           sessionState.lastContentAutoSeekMs = now;
+          armPostSeekSettle(now);
           sendCommandToRole('content', { action: 'seekAndPlay', time: rawExpected });
           sessionState.prevContentPaused = false;
           sessionState.ignoreContentPauseUntilMs = now + 2500;
@@ -786,6 +956,8 @@ function evaluateAdAndSync(updatedRole) {
           sendCommandToRole('content', { action: 'pauseAndSeek', time: 0 });
           sessionState.prevContentPaused = true;
         }
+        sessionState.lastTrackedStreamerTime = s.currentTime || 0;
+        sessionState.lastTrackedStreamerAtMs = now;
         return;
       }
 
@@ -823,32 +995,86 @@ function evaluateAdAndSync(updatedRole) {
       sessionState.prevContentPaused = true;
       sessionState.lastAutoSeekMs = now;
       sessionState.lastContentAutoSeekMs = now;
+      sessionState.lastTrackedStreamerTime = s.currentTime || 0;
+      sessionState.lastTrackedStreamerAtMs = now;
       sendCommandToRole('content', { action: 'pauseAndSeek', time: 0 });
       return;
     }
 
     if (updatedRole === 'streamer') {
-      if (now >= sessionState.ignoreStreamerPauseUntilMs) {
-        if (s.paused !== sessionState.prevStreamerPaused) {
-          if (s.paused && !c.paused) {
-            sendCommandToRole('content', { action: 'pause' });
-            sessionState.prevContentPaused = true;
-          } else if (!s.paused && c.paused) {
-            alignContentToStreamerNow(true);
-            sessionState.prevContentPaused = false;
+      // 1. Detect manual scrubbing on Streamer FIRST (so Content follows Streamer in BOTH Archive & Live modes without bouncing back!)
+      let didHandleStreamerManualSeek = false;
+      if (
+        sessionState.lastTrackedStreamerTime !== null &&
+        now - sessionState.lastStreamerAutoSeekMs > 1200 &&
+        now - sessionState.lastAdEndMs > 1800 &&
+        !sessionState.episodeChangedNotice
+      ) {
+        const dtSec = Math.max(0, (now - sessionState.lastTrackedStreamerAtMs) / 1000);
+        const expectedDelta = s.paused ? 0 : dtSec * (s.playbackRate || 1);
+        const streamerJump = (s.currentTime || 0) - sessionState.lastTrackedStreamerTime;
+        const isSlowAutoSeekCompletion =
+          sessionState.lastStreamerAutoSeekTarget !== null &&
+          now - sessionState.lastStreamerAutoSeekMs < 3500 &&
+          Math.abs((s.currentTime || 0) - sessionState.lastStreamerAutoSeekTarget) <= 4.0;
+        if (Math.abs(streamerJump - expectedDelta) > 2.2) {
+          if (isSlowAutoSeekCompletion) {
+            sessionState.lastStreamerAutoSeekTarget = null;
+          } else {
+            didHandleStreamerManualSeek = true;
+            sessionState.lastStreamerAutoSeekTarget = null;
+            const rawTargetContent = (s.currentTime || 0) + sessionState.targetOffsetSeconds;
+            sessionState.lastAutoSeekMs = now;
+            sessionState.lastContentAutoSeekMs = now;
+            if (rawTargetContent < 0) {
+              sessionState.waitingForPositiveContentStart = true;
+              sessionState.prevStreamerPaused = Boolean(s.paused);
+              sessionState.prevContentPaused = true;
+              sendCommandToRole('content', { action: 'pauseAndSeek', time: 0 });
+            } else {
+              const maxContent = c.duration > 0 ? Math.max(0, c.duration - 0.5) : Infinity;
+              const targetContent = Math.max(0, Math.min(maxContent, rawTargetContent));
+              if (!s.paused) {
+                armPostSeekSettle(now);
+                sendCommandToRole('content', { action: 'seekAndPlay', time: targetContent });
+                sessionState.prevStreamerPaused = false;
+                sessionState.prevContentPaused = false;
+                sessionState.ignoreContentPauseUntilMs = now + 1500;
+              } else {
+                sendCommandToRole('content', { action: 'pauseAndSeek', time: targetContent });
+                sessionState.prevStreamerPaused = true;
+                sessionState.prevContentPaused = true;
+                sessionState.ignoreContentPauseUntilMs = now + 900;
+              }
+            }
           }
         }
-        sessionState.prevStreamerPaused = Boolean(s.paused);
-      } else if (!s.paused && sessionState.prevStreamerPaused) {
-        sessionState.prevStreamerPaused = false;
       }
+
+      // 2. Mirror Play/Pause from Streamer to Content
+      if (!didHandleStreamerManualSeek) {
+        if (now >= sessionState.ignoreStreamerPauseUntilMs) {
+          if (s.paused !== sessionState.prevStreamerPaused) {
+            if (s.paused && !c.paused) {
+              sendCommandToRole('content', { action: 'pause' });
+              sessionState.prevContentPaused = true;
+            } else if (!s.paused && c.paused) {
+              alignContentToStreamerNow(true);
+              sessionState.prevContentPaused = false;
+            }
+          }
+          sessionState.prevStreamerPaused = Boolean(s.paused);
+        } else if (!s.paused && sessionState.prevStreamerPaused) {
+          sessionState.prevStreamerPaused = false;
+        }
+      }
+
+      sessionState.lastTrackedStreamerTime = s.currentTime || 0;
+      sessionState.lastTrackedStreamerAtMs = now;
     } else if (updatedRole === 'content') {
-      const isStreamerLocal = s.platform === 'local';
-      const canSeekStreamer = isStreamerLocal || (!s.isLive && sessionState.adHandlingMode !== 'catch-up');
+      const canSeekStreamer = isArchiveSyncMode(s);
 
       // 1. Detect manual scrubbing on Content's native seekbar FIRST (before pause/play mirroring!)
-      // Prime Video often pauses briefly while scrubbing and resumes at the new timestamp;
-      // checking manual seek first prevents play-mirroring from pulling Content back to Streamer's old time.
       let didHandleContentManualSeek = false;
       if (
         sessionState.lastTrackedContentTime !== null &&
@@ -859,15 +1085,24 @@ function evaluateAdAndSync(updatedRole) {
         const dtSec = Math.max(0, (now - sessionState.lastTrackedContentAtMs) / 1000);
         const expectedDelta = c.paused ? 0 : dtSec * (c.playbackRate || 1);
         const contentJump = (c.currentTime || 0) - sessionState.lastTrackedContentTime;
+        const isSlowAutoSeekCompletion =
+          sessionState.lastContentAutoSeekTarget !== null &&
+          now - sessionState.lastContentAutoSeekMs < 3500 &&
+          Math.abs((c.currentTime || 0) - sessionState.lastContentAutoSeekTarget) <= 4.0;
         if (Math.abs(contentJump - expectedDelta) > 2.2) {
-          if (canSeekStreamer) {
+          if (isSlowAutoSeekCompletion) {
+            sessionState.lastContentAutoSeekTarget = null;
+          } else if (canSeekStreamer) {
             // Archive / Local video mode: ALWAYS mirror Content's manual seek onto Streamer!
             const rawTargetStreamer = (c.currentTime || 0) - sessionState.targetOffsetSeconds;
             const maxStreamer = s.duration > 0 ? Math.max(0, s.duration - 0.5) : Infinity;
             const targetStreamer = Math.max(0, Math.min(maxStreamer, rawTargetStreamer));
             didHandleContentManualSeek = true;
+            sessionState.lastContentAutoSeekTarget = null;
             sessionState.lastAutoSeekMs = now;
+            sessionState.lastStreamerAutoSeekMs = now;
             if (!c.paused) {
+              armPostSeekSettle(now);
               sendCommandToRole('streamer', { action: 'seekAndPlay', time: targetStreamer });
               sessionState.prevStreamerPaused = false;
               sessionState.prevContentPaused = false;
@@ -906,6 +1141,7 @@ function evaluateAdAndSync(updatedRole) {
                 const targetStreamer = Math.max(0, Math.min(maxStreamer, rawTargetStreamer));
                 if (Math.abs((s.currentTime || 0) - targetStreamer) > 0.8) {
                   sessionState.lastAutoSeekMs = now;
+                  sessionState.lastStreamerAutoSeekMs = now;
                   sendCommandToRole('streamer', { action: 'seekAndPlay', time: targetStreamer });
                 } else {
                   sendCommandToRole('streamer', { action: 'play' });
@@ -930,30 +1166,176 @@ function evaluateAdAndSync(updatedRole) {
       sessionState.lastTrackedContentAtMs = now;
     }
 
-    // Large drift recovery only (> 4.0s), never interrupt while video is buffering, 5s cooldown
-    if (
-      !s.paused &&
-      !c.paused &&
-      !s.buffering &&
-      !c.buffering &&
-      now - sessionState.lastAutoSeekMs > 5000
-    ) {
-      const expectedContent = s.currentTime + sessionState.targetOffsetSeconds;
-      const drift = c.currentTime - expectedContent;
-      const absDrift = Math.abs(drift);
+    // Drift Alignment Direction:
+    // - Archive / Local Mode -> sync Streamer to Content (keeps movie/anime Content 100% smooth!)
+    // - Live Stream Mode -> sync Content to Streamer (streamer cannot be scrubbed; never micro-rewind Content)
+    const bothFresh = areBothReportsFresh(now, 650);
+    const contentAutoSeekInFlight =
+      sessionState.lastContentAutoSeekTarget !== null &&
+      now - sessionState.lastContentAutoSeekMs < 3500 &&
+      Math.abs((c.currentTime || 0) - sessionState.lastContentAutoSeekTarget) > 8;
+    const streamerAutoSeekInFlight =
+      sessionState.lastStreamerAutoSeekTarget !== null &&
+      now - sessionState.lastStreamerAutoSeekMs < 3500 &&
+      Math.abs((s.currentTime || 0) - sessionState.lastStreamerAutoSeekTarget) > 8;
+    if (!s.paused && !c.paused && !s.buffering && !c.buffering && !s.smoothAdjusting && !c.smoothAdjusting && bothFresh && !contentAutoSeekInFlight && !streamerAutoSeekInFlight) {
+      const estStreamer = getEstimatedStreamerTime(now);
+      const estContent = getEstimatedContentTime(now);
+      const expectedContent = estStreamer + sessionState.targetOffsetSeconds;
+      const expectedStreamer = estContent - sessionState.targetOffsetSeconds;
+      const drift = estContent - expectedContent; // >0: Content ahead / Streamer behind; <0: Content behind / Streamer ahead
+      const archiveMode = isArchiveSyncMode(s);
 
-      if (expectedContent >= 0 && (c.duration <= 0 || expectedContent < c.duration)) {
-        if (absDrift > 4.0) {
+      if (archiveMode) {
+        if (expectedStreamer >= 0 && (s.duration <= 0 || expectedStreamer < s.duration)) {
+          const inSettleWindow =
+            now < sessionState.postSeekSettleUntilMs &&
+            sessionState.postSeekSettleCount < 2 &&
+            now - sessionState.lastStreamerAutoSeekMs > 1200 &&
+            now - sessionState.lastContentAutoSeekMs > 1200;
+
+          if (inSettleWindow && Math.abs(drift) > 0.35) {
+            sessionState.postSeekSettleCount += 1;
+            sessionState.sustainedDriftCount = 0;
+            sessionState.sustainedDriftDir = 0;
+            sessionState.lastAutoSeekMs = now;
+            sessionState.lastStreamerAutoSeekMs = now;
+            if (Math.abs(drift) >= 2.2) {
+              sendCommandToRole('streamer', { action: 'seek', time: expectedStreamer });
+            } else {
+              sendCommandToRole('streamer', {
+                action: 'nudge',
+                delta: drift,
+                targetTime: expectedStreamer,
+                effectiveDelta: drift,
+                mode: 'smooth'
+              });
+            }
+          } else if (
+            now >= sessionState.postSeekSettleUntilMs &&
+            now - sessionState.lastAutoSeekMs > 5000 &&
+            now - sessionState.lastStreamerAutoSeekMs > 5000 &&
+            now - sessionState.lastContentAutoSeekMs > 5000
+          ) {
+            const needCorrection = drift < -1.2 || drift > 1.0;
+            if (needCorrection) {
+              const dir = drift > 0 ? 1 : -1;
+              if (sessionState.sustainedDriftDir !== dir || now - sessionState.lastDriftSampleAtMs > 4000) {
+                sessionState.sustainedDriftDir = dir;
+                sessionState.sustainedDriftCount = 1;
+                sessionState.lastDriftSampleAtMs = now;
+              } else if (now - sessionState.lastDriftSampleAtMs >= 450) {
+                sessionState.sustainedDriftCount += 1;
+                sessionState.lastDriftSampleAtMs = now;
+              }
+
+              const requiredCount = dir > 0 ? 4 : 5;
+              if (sessionState.sustainedDriftCount >= requiredCount) {
+                sessionState.sustainedDriftCount = 0;
+                sessionState.sustainedDriftDir = 0;
+                sessionState.lastAutoSeekMs = now;
+                sessionState.lastStreamerAutoSeekMs = now;
+                if (drift <= -3.5 || drift >= 2.5) {
+                  sendCommandToRole('streamer', { action: 'seek', time: expectedStreamer });
+                } else {
+                  sendCommandToRole('streamer', {
+                    action: 'nudge',
+                    delta: drift,
+                    targetTime: expectedStreamer,
+                    effectiveDelta: drift,
+                    mode: 'smooth'
+                  });
+                }
+              }
+            } else {
+              sessionState.sustainedDriftCount = 0;
+              sessionState.sustainedDriftDir = 0;
+            }
+          }
+        } else {
+          sessionState.sustainedDriftCount = 0;
+          sessionState.sustainedDriftDir = 0;
+        }
+      } else if (expectedContent >= 0 && (c.duration <= 0 || expectedContent < c.duration)) {
+        const inSettleWindow =
+          now < sessionState.postSeekSettleUntilMs &&
+          sessionState.postSeekSettleCount < 2 &&
+          now - sessionState.lastContentAutoSeekMs > 1200;
+
+        if (inSettleWindow && drift < -0.35) {
+          sessionState.postSeekSettleCount += 1;
+          sessionState.sustainedDriftCount = 0;
+          sessionState.sustainedDriftDir = 0;
           sessionState.lastAutoSeekMs = now;
           sessionState.lastContentAutoSeekMs = now;
-          sendCommandToRole('content', { action: 'seek', time: expectedContent });
+          if (drift <= -2.2) {
+            sendCommandToRole('content', { action: 'seek', time: expectedContent });
+          } else {
+            sendCommandToRole('content', {
+              action: 'nudge',
+              delta: -drift,
+              targetTime: expectedContent,
+              effectiveDelta: -drift,
+              mode: 'smooth'
+            });
+          }
+        } else if (
+          now >= sessionState.postSeekSettleUntilMs &&
+          now - sessionState.lastAutoSeekMs > 5000 &&
+          now - sessionState.lastContentAutoSeekMs > 5000
+        ) {
+          const needCorrection = drift < -1.0 || drift > 1.5;
+          if (needCorrection) {
+            const dir = drift < 0 ? -1 : 1;
+            if (sessionState.sustainedDriftDir !== dir || now - sessionState.lastDriftSampleAtMs > 4000) {
+              sessionState.sustainedDriftDir = dir;
+              sessionState.sustainedDriftCount = 1;
+              sessionState.lastDriftSampleAtMs = now;
+            } else if (now - sessionState.lastDriftSampleAtMs >= 450) {
+              sessionState.sustainedDriftCount += 1;
+              sessionState.lastDriftSampleAtMs = now;
+            }
+
+            const requiredCount = dir < 0 ? 4 : 5;
+            if (sessionState.sustainedDriftCount >= requiredCount) {
+              sessionState.sustainedDriftCount = 0;
+              sessionState.sustainedDriftDir = 0;
+              sessionState.lastAutoSeekMs = now;
+              sessionState.lastContentAutoSeekMs = now;
+              if (drift <= -2.5 || drift > 4.0) {
+                sendCommandToRole('content', { action: 'seek', time: expectedContent });
+              } else {
+                sendCommandToRole('content', {
+                  action: 'nudge',
+                  delta: -drift,
+                  targetTime: expectedContent,
+                  effectiveDelta: -drift,
+                  mode: 'smooth'
+                });
+              }
+            }
+          } else {
+            sessionState.sustainedDriftCount = 0;
+            sessionState.sustainedDriftDir = 0;
+          }
         }
+      } else {
+        sessionState.sustainedDriftCount = 0;
+        sessionState.sustainedDriftDir = 0;
       }
+    } else {
+      sessionState.sustainedDriftCount = 0;
+      sessionState.sustainedDriftDir = 0;
     }
   } else {
+    sessionState.sustainedDriftCount = 0;
+    sessionState.sustainedDriftDir = 0;
     sessionState.prevStreamerPaused = Boolean(s.paused);
     sessionState.prevContentPaused = Boolean(c.paused);
-    if (updatedRole === 'content' && c.hasVideo) {
+    if (updatedRole === 'streamer' && s.hasVideo) {
+      sessionState.lastTrackedStreamerTime = s.currentTime || 0;
+      sessionState.lastTrackedStreamerAtMs = now;
+    } else if (updatedRole === 'content' && c.hasVideo) {
       sessionState.lastTrackedContentTime = c.currentTime || 0;
       sessionState.lastTrackedContentAtMs = now;
     }
@@ -1073,14 +1455,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       if (sessionState.extensionEnabled) {
+        const nowReport = Date.now();
+        const reportAtMs =
+          typeof msg.reportedAtMs === 'number' && Number.isFinite(msg.reportedAtMs)
+            ? Math.min(nowReport, Math.max(nowReport - 400, msg.reportedAtMs))
+            : nowReport;
         if (senderTabId === sessionState.streamerTabId) {
           sessionState.streamer = { ...sessionState.streamer, ...msg.state };
-          sessionState.lastStreamerReportAtMs = Date.now();
+          sessionState.lastStreamerReportAtMs = reportAtMs;
           updateRoleMediaKeyAndResetIfChanged('streamer', sessionState.streamer);
           evaluateAdAndSync('streamer');
           broadcastSessionToActiveTabs();
         } else if (senderTabId === sessionState.contentTabId) {
           sessionState.content = { ...sessionState.content, ...msg.state };
+          sessionState.lastContentReportAtMs = reportAtMs;
           updateRoleMediaKeyAndResetIfChanged('content', sessionState.content);
           evaluateAdAndSync('content');
           broadcastSessionToActiveTabs();
@@ -1118,8 +1506,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           clearRoleSlot('content');
         }
         if (msg.initialState) {
+          const nowAssign = Date.now();
           sessionState.streamer = { ...sessionState.streamer, ...msg.initialState };
+          sessionState.lastStreamerReportAtMs = nowAssign;
           sessionState.prevStreamerPaused = Boolean(sessionState.streamer.paused);
+          sessionState.prevStreamerTime = Number(sessionState.streamer.currentTime) || 0;
+          sessionState.lastTrackedStreamerTime = sessionState.prevStreamerTime;
+          sessionState.lastTrackedStreamerAtMs = nowAssign;
           updateRoleMediaKeyAndResetIfChanged('streamer', sessionState.streamer);
         }
       } else if (msg.role === 'content') {
@@ -1132,8 +1525,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           clearRoleSlot('streamer');
         }
         if (msg.initialState) {
+          const nowAssign = Date.now();
           sessionState.content = { ...sessionState.content, ...msg.initialState };
+          sessionState.lastContentReportAtMs = nowAssign;
           sessionState.prevContentPaused = Boolean(sessionState.content.paused);
+          if (sessionState.content.url) sessionState.prevContentUrl = sessionState.content.url;
+          if (sessionState.content.title) sessionState.prevContentTitle = sessionState.content.title;
+          sessionState.prevContentTime = Number(sessionState.content.currentTime) || 0;
+          sessionState.prevContentDuration = Number(sessionState.content.duration) || 0;
+          sessionState.lastTrackedContentTime = sessionState.prevContentTime;
+          sessionState.lastTrackedContentAtMs = nowAssign;
           updateRoleMediaKeyAndResetIfChanged('content', sessionState.content);
         }
       } else if (msg.role === 'clear') {
@@ -1182,17 +1583,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         !sessionState.streamer.paused &&
         !sessionState.content.paused;
       const action = bothPlaying ? 'pause' : 'play';
+      const wasEpisodeChanged = Boolean(sessionState.episodeChangedNotice);
 
       sessionState.prevStreamerPaused = action === 'pause';
       sessionState.prevContentPaused = action === 'pause';
       if (action === 'play') {
         sessionState.nextEpisodeHoldUntilMs = 0;
+        if (wasEpisodeChanged && sessionState.streamer.hasVideo && sessionState.content.hasVideo) {
+          const nowPlay = Date.now();
+          const estStreamer = getEstimatedStreamerTime(nowPlay);
+          const estContent = getEstimatedContentTime(nowPlay);
+          const fixedNudge = Number(sessionState.cumulativeNudge) || 0;
+          if (estContent <= Math.max(3.0, Math.max(0, fixedNudge) + 2.0)) {
+            sessionState.episodeChangedNotice = false;
+            sessionState.syncLocked = true;
+            sessionState.lastSyncLockAtMs = nowPlay;
+            sessionState.targetOffsetSeconds = fixedNudge - estStreamer;
+          }
+        }
       }
 
-      sendCommandToRole('streamer', { action });
       if (action === 'play' && sessionState.syncLocked) {
-        alignContentToStreamerNow(true);
+        if (!wasEpisodeChanged && !sessionState.waitingForPositiveContentStart && isArchiveSyncMode()) {
+          sendCommandToRole('content', { action: 'play' });
+          alignStreamerToContentNow(true, 0.45);
+        } else {
+          sendCommandToRole('streamer', { action: 'play' });
+          alignContentToStreamerNow(true, wasEpisodeChanged ? 0.2 : 0.45);
+        }
+        if (wasEpisodeChanged) persistSessionState();
       } else {
+        sendCommandToRole('streamer', { action });
         sendCommandToRole('content', { action });
       }
       broadcastSessionToActiveTabs();
@@ -1201,12 +1622,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
 
     case 'master:resyncToLockedOffset': {
+      const wasEpisodeChanged = Boolean(sessionState.episodeChangedNotice);
+      const nowResync = Date.now();
+      const estStreamer = getEstimatedStreamerTime(nowResync);
+      const estContent = getEstimatedContentTime(nowResync);
+      const fixedNudge = Number(sessionState.cumulativeNudge) || 0;
       sessionState.ocrWaitingForStart = false;
+      sessionState.episodeChangedNotice = false;
       sessionState.syncLocked = true;
+      sessionState.lastSyncLockAtMs = nowResync;
+      sessionState.sustainedDriftCount = 0;
+      sessionState.sustainedDriftDir = 0;
       sessionState.prevStreamerPaused = false;
       sessionState.prevContentPaused = false;
-      sendCommandToRole('streamer', { action: 'play' });
-      alignContentToStreamerNow(true);
+      const atNextEpisodeHead = wasEpisodeChanged && estContent <= Math.max(3.0, Math.max(0, fixedNudge) + 2.0);
+      if (atNextEpisodeHead) {
+        sessionState.targetOffsetSeconds = fixedNudge - estStreamer;
+      }
+      if (!atNextEpisodeHead && !sessionState.waitingForPositiveContentStart && isArchiveSyncMode()) {
+        sendCommandToRole('content', { action: 'play' });
+        alignStreamerToContentNow(true, 0.25);
+      } else {
+        sendCommandToRole('streamer', { action: 'play' });
+        alignContentToStreamerNow(true, 0.25);
+      }
       persistSessionState();
       broadcastSessionToActiveTabs();
       sendResponse({ ok: true, session: getPublicSessionSnapshot() });
@@ -1217,6 +1656,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const delta = Number(msg.delta) || 0;
       const nowSeek = Date.now();
       sessionState.lastAutoSeekMs = nowSeek;
+      sessionState.lastStreamerAutoSeekMs = nowSeek;
       sessionState.lastContentAutoSeekMs = nowSeek;
       sendCommandToRole('streamer', { action: 'seekRelative', delta });
 
@@ -1255,14 +1695,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
 
     case 'master:toggleSyncLock': {
+      const wasEpisodeChanged = Boolean(sessionState.episodeChangedNotice);
       sessionState.syncLocked = !sessionState.syncLocked;
       sessionState.ocrWaitingForStart = false;
       sessionState.episodeChangedNotice = false;
       sessionState.waitingForPositiveContentStart = false;
+      sessionState.sustainedDriftCount = 0;
+      sessionState.sustainedDriftDir = 0;
       sessionState.prevStreamerPaused = Boolean(sessionState.streamer.paused);
       sessionState.prevContentPaused = Boolean(sessionState.content.paused);
       if (sessionState.syncLocked && sessionState.streamer.hasVideo && sessionState.content.hasVideo) {
-        sessionState.targetOffsetSeconds = sessionState.content.currentTime - sessionState.streamer.currentTime;
+        const nowLock = Date.now();
+        sessionState.lastSyncLockAtMs = nowLock;
+        const estStreamer = getEstimatedStreamerTime(nowLock);
+        const estContent = getEstimatedContentTime(nowLock);
+        const fixedNudge = Number(sessionState.cumulativeNudge) || 0;
+        if (wasEpisodeChanged && estContent <= Math.max(3.0, Math.max(0, fixedNudge) + 2.0)) {
+          // Next episode parked at episode head: preserve fixed nudge from previous episode without double-adding
+          sessionState.targetOffsetSeconds = fixedNudge - estStreamer;
+          alignContentToStreamerNow(!sessionState.streamer.paused, 0.25);
+        } else {
+          sessionState.targetOffsetSeconds = estContent - estStreamer;
+        }
       }
       persistSessionState();
       broadcastSessionToActiveTabs();
@@ -1271,13 +1725,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
 
     case 'master:lockCurrentOffset': {
-      sessionState.targetOffsetSeconds = sessionState.content.currentTime - sessionState.streamer.currentTime;
+      const wasEpisodeChanged = Boolean(sessionState.episodeChangedNotice);
+      const nowLock = Date.now();
+      const estStreamer = getEstimatedStreamerTime(nowLock);
+      const estContent = getEstimatedContentTime(nowLock);
+      const fixedNudge = Number(sessionState.cumulativeNudge) || 0;
       sessionState.syncLocked = true;
+      sessionState.lastSyncLockAtMs = nowLock;
       sessionState.ocrWaitingForStart = false;
       sessionState.episodeChangedNotice = false;
       sessionState.waitingForPositiveContentStart = false;
+      sessionState.sustainedDriftCount = 0;
+      sessionState.sustainedDriftDir = 0;
       sessionState.prevStreamerPaused = Boolean(sessionState.streamer.paused);
       sessionState.prevContentPaused = Boolean(sessionState.content.paused);
+      if (wasEpisodeChanged && estContent <= Math.max(3.0, Math.max(0, fixedNudge) + 2.0)) {
+        sessionState.targetOffsetSeconds = fixedNudge - estStreamer;
+        alignContentToStreamerNow(!sessionState.streamer.paused, 0.25);
+      } else {
+        sessionState.targetOffsetSeconds = estContent - estStreamer;
+      }
       persistSessionState();
       broadcastSessionToActiveTabs();
       sendResponse({ ok: true, session: getPublicSessionSnapshot() });
@@ -1304,6 +1771,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       if (msg.method) sessionState.nudgeMethod = msg.method;
       sessionState.cumulativeNudge = nextNudge;
+      sessionState.sustainedDriftCount = 0;
+      sessionState.sustainedDriftDir = 0;
       const nowNudge = Date.now();
 
       if (sessionState.ocrWaitingForStart) {
@@ -1335,15 +1804,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           } else {
             sessionState.prevContentPaused = true;
           }
-        } else if (Math.abs(delta) > 0.001 || Math.abs(rawExpected - (sessionState.content.currentTime || 0)) > 0.15) {
-          const effectiveDelta = rawExpected - (sessionState.content.currentTime || 0);
+        } else if (Math.abs(delta) > 0.001 || Math.abs(rawExpected - getEstimatedContentTime(nowNudge)) > 0.15) {
+          const effectiveDelta = rawExpected - getEstimatedContentTime(nowNudge);
           const useInstant =
             sessionState.nudgeMethod === 'instant' ||
             Boolean(sessionState.content.paused) ||
             Math.abs(delta) >= 0.8 ||
-            Math.abs(effectiveDelta) >= 0.8;
+            Math.abs(effectiveDelta) >= 1.5;
           if (useInstant) {
             sessionState.ignoreContentPauseUntilMs = nowNudge + 1200;
+            armPostSeekSettle(nowNudge);
           }
           sendCommandToRole('content', {
             action: 'nudge',
@@ -1384,11 +1854,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const fixedNudge = Number(sessionState.cumulativeNudge) || 0;
       const waitPos = Math.max(0, fixedNudge);
       const nowArm = Date.now();
+      const c = sessionState.content || {};
+      const onOldEpisodeEndScreen =
+        Boolean(msg.autoFromWatcher) &&
+        c.hasVideo &&
+        (Boolean(c.ended) ||
+          (c.duration > 60 && (c.currentTime || 0) >= Math.max(60, waitPos + 30)));
       sessionState.lastAutoSeekMs = nowArm;
-      sessionState.lastContentAutoSeekMs = nowArm;
-      sessionState.prevContentPaused = true;
+      if (!onOldEpisodeEndScreen) {
+        sessionState.lastContentAutoSeekMs = nowArm;
+        sessionState.prevContentPaused = true;
+        sendCommandToRole('content', { action: 'pauseAndSeek', time: waitPos });
+      }
       persistSessionState();
-      sendCommandToRole('content', { action: 'pauseAndSeek', time: waitPos });
       broadcastSessionToActiveTabs();
       sendResponse({ ok: true, session: getPublicSessionSnapshot() });
       return false;
@@ -1397,14 +1875,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'master:startFromOcrTrigger': {
       const timerSeconds = Number(msg.seconds) || 0;
       const fixedNudge = Number(sessionState.cumulativeNudge) || 0;
-      const effectiveContent = timerSeconds + fixedNudge;
+      const nowTrig = Date.now();
+      const captureDelaySec =
+        !sessionState.streamer.paused && typeof msg.capturedAtMs === 'number'
+          ? Math.max(0, Math.min(2.0, (nowTrig - msg.capturedAtMs) / 1000)) * (sessionState.streamer.playbackRate || 1)
+          : 0;
+      const hasExactStreamerAtCap =
+        typeof msg.streamerTimeAtCapture === 'number' && Number.isFinite(msg.streamerTimeAtCapture);
+      const estStreamer = hasExactStreamerAtCap
+        ? msg.streamerTimeAtCapture + captureDelaySec
+        : getEstimatedStreamerTime(nowTrig);
+      const effectiveContent = timerSeconds + captureDelaySec + fixedNudge;
       sessionState.ocrWaitingForStart = false;
       sessionState.episodeChangedNotice = false;
       sessionState.nextEpisodeHoldUntilMs = 0;
-      const nowTrig = Date.now();
       sessionState.lastAutoSeekMs = nowTrig;
       sessionState.lastContentAutoSeekMs = nowTrig;
-      sessionState.targetOffsetSeconds = effectiveContent - sessionState.streamer.currentTime;
+      sessionState.lastSyncLockAtMs = nowTrig;
+      sessionState.sustainedDriftCount = 0;
+      sessionState.sustainedDriftDir = 0;
+      sessionState.targetOffsetSeconds = effectiveContent - estStreamer;
       sessionState.syncLocked = true;
       sessionState.prevStreamerPaused = Boolean(sessionState.streamer.paused);
       if (msg.ocrNormalizedRect) {
@@ -1413,6 +1903,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (effectiveContent >= 0) {
         sessionState.waitingForPositiveContentStart = false;
         sessionState.prevContentPaused = false;
+        armPostSeekSettle(nowTrig);
         persistSessionState();
         sendCommandToRole('content', { action: 'seekAndPlay', time: effectiveContent });
         sessionState.ignoreContentPauseUntilMs = Date.now() + 2500;
@@ -1432,14 +1923,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const timerSeconds = Number(msg.seconds);
       if (!Number.isNaN(timerSeconds) && timerSeconds >= 0) {
         const fixedNudge = Number(sessionState.cumulativeNudge) || 0;
-        const effectiveContent = timerSeconds + fixedNudge;
+        const nowSync = Date.now();
+        const captureDelaySec =
+          !sessionState.streamer.paused && typeof msg.capturedAtMs === 'number'
+            ? Math.max(0, Math.min(2.0, (nowSync - msg.capturedAtMs) / 1000)) * (sessionState.streamer.playbackRate || 1)
+            : 0;
+        const hasExactStreamerAtCap =
+          typeof msg.streamerTimeAtCapture === 'number' && Number.isFinite(msg.streamerTimeAtCapture);
+        const estStreamer = hasExactStreamerAtCap
+          ? msg.streamerTimeAtCapture + captureDelaySec
+          : getEstimatedStreamerTime(nowSync);
+        const effectiveContent = timerSeconds + captureDelaySec + fixedNudge;
         sessionState.ocrWaitingForStart = false;
         sessionState.episodeChangedNotice = false;
         sessionState.nextEpisodeHoldUntilMs = 0;
-        const nowSync = Date.now();
         sessionState.lastAutoSeekMs = nowSync;
         sessionState.lastContentAutoSeekMs = nowSync;
-        sessionState.targetOffsetSeconds = effectiveContent - sessionState.streamer.currentTime;
+        sessionState.lastSyncLockAtMs = nowSync;
+        sessionState.sustainedDriftCount = 0;
+        sessionState.sustainedDriftDir = 0;
+        sessionState.targetOffsetSeconds = effectiveContent - estStreamer;
         sessionState.syncLocked = true;
         sessionState.prevStreamerPaused = Boolean(sessionState.streamer.paused);
         if (msg.ocrNormalizedRect) {
@@ -1448,6 +1951,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (effectiveContent >= 0) {
           sessionState.waitingForPositiveContentStart = false;
           sessionState.prevContentPaused = Boolean(sessionState.content.paused);
+          if (!sessionState.streamer.paused) {
+            armPostSeekSettle(nowSync);
+          }
           persistSessionState();
           const cmdAction = !sessionState.streamer.paused ? 'seekAndPlay' : 'seek';
           sendCommandToRole('content', { action: cmdAction, time: effectiveContent });
@@ -1691,17 +2197,61 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sessionState.contentTabId
       ) {
         const safeMessages = Array.isArray(msg.messages) ? msg.messages.slice(0, 60) : [];
-        chrome.tabs
-          .sendMessage(sessionState.contentTabId, {
-            type: 'chatOverlay:render',
-            messages: safeMessages,
-            reset: Boolean(msg.reset),
-            status: typeof msg.status === 'string' ? msg.status : 'ok',
-            statusText: typeof msg.statusText === 'string' ? msg.statusText.slice(0, 200) : ''
-          })
-          .catch(() => {});
+        const renderPayload = {
+          type: 'chatOverlay:render',
+          messages: safeMessages,
+          reset: Boolean(msg.reset),
+          status: typeof msg.status === 'string' ? msg.status : 'ok',
+          statusText: typeof msg.statusText === 'string' ? msg.statusText.slice(0, 200) : ''
+        };
+        if (typeof msg.canSend === 'boolean') {
+          renderPayload.canSend = msg.canSend;
+        }
+        if (typeof msg.sendHint === 'string') {
+          renderPayload.sendHint = msg.sendHint.slice(0, 120);
+        }
+        chrome.tabs.sendMessage(sessionState.contentTabId, renderPayload).catch(() => {});
       }
       sendResponse({ ok: true });
+      return false;
+    }
+
+    case 'chatOverlay:sendMessage': {
+      if (!senderTabId || senderTabId !== sessionState.contentTabId) {
+        sendResponse({ ok: false, error: '本編枠タブからのみチャットを送信できます。' });
+        return false;
+      }
+      if (!sessionState.streamerTabId || (sessionState.streamer.platform && sessionState.streamer.platform !== 'youtube')) {
+        sendResponse({ ok: false, error: 'YouTubeの配信タブが設定されていません。' });
+        return false;
+      }
+      const text = typeof msg.text === 'string' ? msg.text.replace(/\r?\n/g, ' ').trim() : '';
+      if (!text) {
+        sendResponse({ ok: false, error: 'メッセージを入力してください。' });
+        return false;
+      }
+      if (text.length > 200) {
+        sendResponse({ ok: false, error: '200文字以内で入力してください。' });
+        return false;
+      }
+
+      try {
+        const sendPromise = chrome.tabs.sendMessage(sessionState.streamerTabId, {
+          type: 'chatOverlay:submitToYoutube',
+          text
+        });
+        if (sendPromise && typeof sendPromise.then === 'function') {
+          sendPromise
+            .then((res) => {
+              sendResponse(res || { ok: false, error: '配信タブから応答がありませんでした。' });
+            })
+            .catch(() => {
+              sendResponse({ ok: false, error: '配信タブに接続できませんでした。' });
+            });
+          return true;
+        }
+      } catch (_) {}
+      sendResponse({ ok: false, error: '配信タブへの送信に失敗しました。' });
       return false;
     }
 
@@ -1777,6 +2327,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         globalThis.__wpsLastCaptureVisibleTabMs = Date.now();
         chrome.tabs.captureVisibleTab(winId, { format: 'png' }, (dataUrl) => {
+          const capturedAtMs = Date.now();
           const errMsg = chrome.runtime.lastError ? chrome.runtime.lastError.message : '';
           if (errMsg || !dataUrl) {
             if (!retried && errMsg.includes('MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND')) {
@@ -1785,7 +2336,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
             sendResponse({ ok: false, error: errMsg || 'Capture failed' });
           } else {
-            sendResponse({ ok: true, dataUrl });
+            sendResponse({ ok: true, dataUrl, capturedAtMs });
           }
         });
       };

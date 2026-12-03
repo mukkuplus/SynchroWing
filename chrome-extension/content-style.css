@@ -971,6 +971,85 @@
   background: #24ecc3;
 }
 
+.wps-chat-input-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 16px 6px 8px;
+  border-top: 1px solid rgba(0, 212, 170, 0.3);
+  background: rgba(9, 14, 22, 0.96);
+  flex-shrink: 0;
+}
+
+.wps-chat-input-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.wps-chat-input {
+  flex: 1;
+  min-width: 0;
+  background: #141b2b;
+  color: #eef2f9;
+  border: 1px solid #354769;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12.5px;
+  outline: none;
+  user-select: text;
+}
+
+.wps-chat-input:focus {
+  border-color: #00d4aa;
+  box-shadow: 0 0 0 1px rgba(0, 212, 170, 0.35);
+}
+
+.wps-chat-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.wps-btn.wps-chat-send-btn {
+  padding: 5px 10px;
+  font-size: 12px;
+  background: linear-gradient(135deg, #009e7f, #00c49f);
+  border-color: #5ef2d2;
+  color: #031c17;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+
+.wps-btn.wps-chat-send-btn:hover:not(:disabled) {
+  background: linear-gradient(135deg, #00b894, #24ecc3);
+  border-color: #ffffff;
+  color: #021410;
+}
+
+.wps-btn.wps-chat-send-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  background: #1e293b;
+  border-color: #475569;
+  color: #94a3b8;
+}
+
+.wps-chat-input-feedback {
+  font-size: 11px;
+  color: #93c5fd;
+  min-height: 0;
+  line-height: 1.3;
+  padding: 0 2px;
+}
+
+.wps-chat-input-feedback.is-error {
+  color: #fda4af;
+}
+
+.wps-chat-input-feedback.is-ok {
+  color: #5ef2d2;
+}
+
 .wps-vol-slider {
   width: 78px;
   accent-color: #4f8cff;

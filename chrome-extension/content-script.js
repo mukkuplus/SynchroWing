@@ -18,6 +18,7 @@
   let myRole = null; // 'streamer' | 'content' | null
   let currentSession = null;
   let smoothNudgeTimer = null;
+  let smoothNudgeCheckFn = null;
   let basePlaybackRate = 1.0;
   let savedOcrVideoRect = null;
   let panelMode = 'compact-v'; // 'compact-h' | 'compact-v' | 'full'
@@ -29,6 +30,8 @@
   let docPipWindow = null;
   let docPipCanvas = null;
   let mainLoopInterval = null;
+  let lastStateReportSentMs = 0;
+  const boundStateReportVideos = new WeakSet();
   let instanceDisposed = false;
   let danimePromptDismissed = false;
   let isDockMinimized = false;
@@ -73,9 +76,10 @@
     docPipWindow = null;
     docPipCanvas = null;
     if (smoothNudgeTimer) {
-      clearTimeout(smoothNudgeTimer);
+      clearInterval(smoothNudgeTimer);
       smoothNudgeTimer = null;
     }
+    smoothNudgeCheckFn = null;
     document.removeEventListener('fullscreenchange', syncRootMountToFullscreen);
     document.removeEventListener('webkitfullscreenchange', syncRootMountToFullscreen);
     const existingRoot = document.getElementById('wps-root-container');
@@ -479,6 +483,45 @@
     return null;
   }
 
+  function getPrimeSsaiShiftNow(platform = detectPlatform()) {
+    return platform === 'prime' ? lastPrimeSsaiShift : 0;
+  }
+
+  function getNetVideoTimeNow(video, platform = detectPlatform()) {
+    if (!video) return 0;
+    return Math.max(0, (video.currentTime || 0) - getPrimeSsaiShiftNow(platform));
+  }
+
+  function bindStateReportEvents(video) {
+    if (!video || boundStateReportVideos.has(video)) return;
+    boundStateReportVideos.add(video);
+
+    const handleImmediate = () => {
+      if (!isExtensionContextValid() || instanceDisposed) return;
+      if (myRole !== 'streamer' && myRole !== 'content') return;
+      sendVideoStateReportNow(Date.now());
+    };
+
+    const handleTimeUpdate = () => {
+      if (!isExtensionContextValid() || instanceDisposed) return;
+      if (typeof smoothNudgeCheckFn === 'function') {
+        smoothNudgeCheckFn();
+      }
+      if (myRole !== 'streamer' && myRole !== 'content') return;
+      const nowMs = Date.now();
+      if (nowMs - lastStateReportSentMs >= 180) {
+        sendVideoStateReportNow(nowMs);
+      }
+    };
+
+    video.addEventListener('play', handleImmediate);
+    video.addEventListener('pause', handleImmediate);
+    video.addEventListener('seeked', handleImmediate);
+    video.addEventListener('ended', handleImmediate);
+    video.addEventListener('ratechange', handleImmediate);
+    video.addEventListener('timeupdate', handleTimeUpdate);
+  }
+
   function gatherLocalVideoState() {
     const video = getBestVideoElement();
     const isAdPlaying = detectAdPlaying(video);
@@ -526,12 +569,19 @@
       const justEndedAd = !isAdPlaying && wasPrimeAdPlaying;
       const isRawStable = Math.abs(rawTime - prevRawSnapshot) <= 2.5;
 
-      // Never recalibrate SSAI shift mid-seek (when UI timeindicator lags behind video.currentTime after user scrub)
+      // Never recalibrate SSAI shift mid-seek or for sub-3.5s UI integer lag (prevents 0..1.5s sawtooth jitter!)
       if (!isAdPlaying && !video.seeking && (justEndedAd || (isRawStable && now - lastPrimeShiftCheckMs >= 400))) {
         lastPrimeShiftCheckMs = now;
         const uiSec = getPrimeVideoUiElapsedSeconds();
         if (uiSec !== null && rawTime >= uiSec - 1 && rawTime - uiSec <= 600) {
-          lastPrimeSsaiShift = Math.max(0, rawTime - uiSec);
+          const rawUiDiff = rawTime - uiSec;
+          if (rawUiDiff < 3.5) {
+            if (justEndedAd || lastPrimeSsaiShift !== 0) {
+              lastPrimeSsaiShift = 0;
+            }
+          } else if (justEndedAd || Math.abs(rawUiDiff - lastPrimeSsaiShift) >= 3.5) {
+            lastPrimeSsaiShift = Math.max(0, rawUiDiff - 0.5);
+          }
         } else if (justEndedAd) {
           const rawAdvanceDuringAd = rawTime - primeAdStartRawTime;
           if (rawAdvanceDuringAd >= 4 && rawAdvanceDuringAd <= 300) {
@@ -544,6 +594,7 @@
     }
 
     bindVolumeGuard(video);
+    bindStateReportEvents(video);
     if (
       !isAdPlaying &&
       targetForcedVolume !== null &&
@@ -559,7 +610,9 @@
       url: location.href,
       title: document.title || '',
       paused: video.paused,
+      ended: Boolean(video.ended),
       buffering: video.readyState < 3,
+      smoothAdjusting: Boolean(smoothNudgeTimer),
       currentTime: reportedTime,
       duration: Number.isFinite(video.duration) ? video.duration : seekableEnd,
       volume: video.volume,
@@ -732,40 +785,82 @@
         const mode = cmd.mode || 'smooth';
 
         if (smoothNudgeTimer) {
-          clearTimeout(smoothNudgeTimer);
+          clearInterval(smoothNudgeTimer);
           smoothNudgeTimer = null;
+          smoothNudgeCheckFn = null;
           video.playbackRate = basePlaybackRate;
         } else if (video.playbackRate >= 0.25 && video.playbackRate <= 2.0) {
           basePlaybackRate = video.playbackRate;
         }
 
-        if (mode === 'instant' || video.paused || Math.abs(actualDelta) >= 0.8) {
+        if (mode === 'instant' || video.paused || Math.abs(actualDelta) >= 4.2 || (mode !== 'smooth' && Math.abs(actualDelta) >= 0.8)) {
           const desiredRaw = hasTargetTime ? (cmd.targetTime + ssaiShift) : ((video.currentTime || 0) + actualDelta);
           const maxT = Number.isFinite(video.duration) && video.duration > 1 ? video.duration - 0.5 : Infinity;
           video.currentTime = Math.max(0, Math.min(maxT, desiredRaw));
         } else if (Math.abs(actualDelta) >= 0.03) {
-          // Use unclamped safe playbackRate shift (0.6x..1.5x) for exact displacement, then verify & snap if player ignored rate change
-          const rateShift = actualDelta >= 0
-            ? Math.min(0.5, Math.max(0.2, actualDelta * 2))
-            : -Math.min(0.4, Math.max(0.2, Math.abs(actualDelta) * 2));
-          const durationMs = Math.max(120, Math.min(2000, Math.round((Math.abs(actualDelta) / Math.abs(rateShift)) * 1000)));
-          const expectedEndNetTime = hasTargetTime
-            ? cmd.targetTime + (durationMs / 1000) * basePlaybackRate
-            : null;
+          // Closed-loop playbackRate phase adjustment: never writes video.currentTime on completion (zero MSE keyframe rewind!)
+          const sign = actualDelta >= 0 ? 1 : -1;
+          const rateShift = sign > 0
+            ? Math.min(0.45, Math.max(0.18, actualDelta * 0.6))
+            : -Math.min(0.30, Math.max(0.15, Math.abs(actualDelta) * 0.4));
           const tempRate = Math.min(2.0, Math.max(0.25, basePlaybackRate + rateShift));
-          video.playbackRate = tempRate;
-          smoothNudgeTimer = setTimeout(() => {
-            video.playbackRate = basePlaybackRate;
-            smoothNudgeTimer = null;
-            if (expectedEndNetTime !== null && !video.paused && isExtensionContextValid()) {
-              const latestShift = detectPlatform() === 'prime' ? lastPrimeSsaiShift : 0;
-              const nowNet = Math.max(0, (video.currentTime || 0) - latestShift);
-              if (Math.abs(nowNet - expectedEndNetTime) >= 0.15) {
-                const maxT = Number.isFinite(video.duration) && video.duration > 1 ? video.duration - 0.5 : Infinity;
-                video.currentTime = Math.max(0, Math.min(maxT, expectedEndNetTime + latestShift));
-              }
+          const effectiveShiftRate = Math.abs(tempRate - basePlaybackRate);
+
+          if (effectiveShiftRate < 0.05) {
+            if (Math.abs(actualDelta) >= 0.4 && sign > 0) {
+              const maxT = Number.isFinite(video.duration) && video.duration > 1 ? video.duration - 0.5 : Infinity;
+              video.currentTime = Math.max(0, Math.min(maxT, currentNetTime + actualDelta + ssaiShift));
             }
-          }, durationMs);
+            break;
+          }
+
+          const startWallMs = performance.now();
+          const startNetTime = currentNetTime;
+          const maxDurationMs = Math.min(
+            18000,
+            Math.max(1200, Math.round((Math.abs(actualDelta) / effectiveShiftRate) * 1000) + 1500)
+          );
+          video.playbackRate = tempRate;
+
+          const stopSmoothNudge = () => {
+            if (smoothNudgeTimer) {
+              clearInterval(smoothNudgeTimer);
+              smoothNudgeTimer = null;
+            }
+            smoothNudgeCheckFn = null;
+            video.playbackRate = basePlaybackRate;
+          };
+
+          const checkProgress = () => {
+            if (!isExtensionContextValid() || instanceDisposed || video.paused || video.seeking) {
+              stopSmoothNudge();
+              return;
+            }
+            const elapsedSec = (performance.now() - startWallMs) / 1000;
+            const nowNet = getNetVideoTimeNow(video, detectPlatform());
+            const achievedShift = (nowNet - startNetTime) - elapsedSec * basePlaybackRate;
+
+            const done = sign > 0
+              ? achievedShift >= actualDelta - 0.02
+              : achievedShift <= actualDelta + 0.02;
+            if (done || elapsedSec * 1000 >= maxDurationMs) {
+              stopSmoothNudge();
+              return;
+            }
+
+            if (elapsedSec >= 0.5 && sign > 0 && actualDelta >= 0.5 && Math.abs(video.playbackRate - basePlaybackRate) < 0.03) {
+              stopSmoothNudge();
+              const targetForward = hasTargetTime
+                ? cmd.targetTime + elapsedSec * basePlaybackRate
+                : nowNet + (actualDelta - achievedShift);
+              const latestShift = getPrimeSsaiShiftNow();
+              const maxT = Number.isFinite(video.duration) && video.duration > 1 ? video.duration - 0.5 : Infinity;
+              video.currentTime = Math.max(0, Math.min(maxT, targetForward + latestShift));
+            }
+          };
+
+          smoothNudgeCheckFn = checkProgress;
+          smoothNudgeTimer = setInterval(checkProgress, 50);
         }
         break;
       }
@@ -1137,6 +1232,13 @@
           </div>
           <button id="wps-chat-jump-bottom" class="wps-chat-jump-bottom wps-hidden" title="最新のコメントまでスクロールして自動追従を再開">⬇ 最新コメントへ</button>
         </div>
+        <div id="wps-chat-input-bar" class="wps-chat-input-bar">
+          <div class="wps-chat-input-row">
+            <input id="wps-chat-input" type="text" class="wps-chat-input" maxlength="200" placeholder="ライブチャットを入力... (Enterで送信)" autocomplete="off" />
+            <button id="wps-btn-chat-send" class="wps-btn wps-chat-send-btn" title="YouTubeライブチャットへ送信">送信</button>
+          </div>
+          <div id="wps-chat-input-feedback" class="wps-chat-input-feedback wps-hidden"></div>
+        </div>
       </div>
       <canvas id="wps-pip-relay-canvas" width="420" height="236" style="position:fixed;bottom:0;right:0;width:4px;height:4px;opacity:0.01;pointer-events:none;z-index:-1;"></canvas>
       <video id="wps-pip-relay-video" muted playsinline autoplay style="position:fixed;bottom:0;right:0;width:8px;height:8px;opacity:0.01;pointer-events:none;z-index:-1;"></video>
@@ -1173,6 +1275,7 @@
       'wps-ocr-layer', 'wps-ocr-banner-text', 'wps-btn-ocr-confirm', 'wps-btn-ocr-manual', 'wps-btn-ocr-cancel', 'wps-ocr-box', 'wps-ocr-box-label',
       'wps-inpage-overlay', 'wps-inpage-overlay-header', 'wps-btn-overlay-crop', 'wps-overlay-opacity', 'wps-overlay-vol-streamer', 'wps-btn-close-overlay', 'wps-overlay-canvas', 'wps-btn-overlay-chat', 'wps-pip-relay-canvas', 'wps-pip-relay-video',
       'wps-chat-overlay', 'wps-chat-overlay-header', 'wps-chat-opacity', 'wps-btn-chat-font-dec', 'wps-btn-chat-font-inc', 'wps-btn-close-chat-overlay', 'wps-chat-overlay-list', 'wps-chat-jump-bottom',
+      'wps-chat-input-bar', 'wps-chat-input', 'wps-btn-chat-send', 'wps-chat-input-feedback',
       'wps-danime-prompt', 'wps-danime-prompt-desc', 'wps-btn-danime-accept', 'wps-btn-danime-decline',
       'wps-tooltip'
     ];
@@ -1311,7 +1414,7 @@
 
   let lastOcrCaptureError = '';
 
-  async function grabCroppedTimerDataUrl(normRect) {
+  async function grabCroppedTimerFrame(normRect) {
     lastOcrCaptureError = '';
     const video = getBestVideoElement();
     if (video && video.videoWidth > 0 && video.videoHeight > 0 && normRect.target === 'video') {
@@ -1326,7 +1429,13 @@
         canvas.height = sh;
         const ctx = canvas.getContext('2d');
         ctx.drawImage(video, sx, sy, sw, sh, 0, 0, sw, sh);
-        return canvas.toDataURL('image/png');
+        const capturedAtMs = Date.now();
+        const streamerTimeAtCapture = getNetVideoTimeNow(video, detectPlatform());
+        return {
+          dataUrl: canvas.toDataURL('image/png'),
+          capturedAtMs,
+          streamerTimeAtCapture
+        };
       } catch (_) {}
     }
 
@@ -1376,6 +1485,16 @@
       }
     }
     if (cap && cap.ok && cap.dataUrl) {
+      const capturedAtMs = typeof cap.capturedAtMs === 'number' ? cap.capturedAtMs : Date.now();
+      let streamerTimeAtCapture = null;
+      if (video) {
+        const netNow = getNetVideoTimeNow(video, detectPlatform());
+        const postCapSec = video.paused
+          ? 0
+          : Math.max(0, Math.min(0.5, (Date.now() - capturedAtMs) / 1000)) * (video.playbackRate || 1);
+        streamerTimeAtCapture = Math.max(0, netNow - postCapSec);
+      }
+
       const fullImg = await new Promise((resolve, reject) => {
         const im = new Image();
         im.onload = () => resolve(im);
@@ -1392,7 +1511,11 @@
       canvas.height = sh;
       const ctx = canvas.getContext('2d');
       ctx.drawImage(fullImg, sx, sy, sw, sh, 0, 0, sw, sh);
-      return canvas.toDataURL('image/png');
+      return {
+        dataUrl: canvas.toDataURL('image/png'),
+        capturedAtMs,
+        streamerTimeAtCapture
+      };
     }
 
     lastOcrCaptureError = (cap && cap.error) || 'captureVisibleTab failed';
@@ -1407,6 +1530,9 @@
     }
     lastAutoWatchedOcrSec = null;
     isAutoWatchTickRunning = false;
+    if (ui['wps-ocr-msg'] && ui['wps-ocr-msg'].textContent.includes('次話タイマー待機中')) {
+      setOcrStatusFeedback('');
+    }
   }
 
   function stopPostStartOcrVerification() {
@@ -1431,6 +1557,7 @@
     const startedAtMs = Date.now();
     let resyncCount = 0;
     let lastResyncMs = 0;
+    let mismatchStreak = 0;
     let isVerifyTickRunning = false;
 
     postStartVerifyTimer = setInterval(async () => {
@@ -1453,9 +1580,9 @@
           return;
         }
 
-        const dataUrl = await grabCroppedTimerDataUrl(normRect);
-        if (!dataUrl) return;
-        const res = await window.WatchPartyOCR.recognizeTimerFromDataUrl(dataUrl);
+        const frame = await grabCroppedTimerFrame(normRect);
+        if (!frame || !frame.dataUrl) return;
+        const res = await window.WatchPartyOCR.recognizeTimerFromDataUrl(frame.dataUrl);
         if (!res || !res.ok) return;
 
         // If timer returned to 00:00:00 or negative countdown (e.g. -00:00:01 -> 00:00:00), revert to zero-wait!
@@ -1465,63 +1592,72 @@
           return;
         }
 
-        // If positive 1..30s and Content playback position drifted >= 1.2s from (OCR timer + fixed nudge) after 1.3s startup buffer, auto-resync!
-        if (elapsedMs >= 1300 && res.seconds >= 1 && res.seconds <= 30 && resyncCount < 2 && Date.now() - lastResyncMs >= 1400) {
-          const contentState = currentSession.content || {};
+        // Only resync if the streamer's onscreen timer itself diverged >= 2.0s from the locked offset for 2 consecutive checks.
+        // Never compare against Content's startup buffered currentTime (that is absorbed by Post-Seek Settle without seeking).
+        if (elapsedMs >= 1800 && res.seconds >= 1 && res.seconds <= 30 && resyncCount < 1 && Date.now() - lastResyncMs >= 2000) {
           const streamerState = currentSession.streamer || {};
-          if (contentState.hasVideo && !contentState.isAdPlaying && !contentState.paused && !streamerState.paused) {
+          if (!streamerState.paused && typeof frame.streamerTimeAtCapture === 'number') {
             const fixedNudge = Number(currentSession.cumulativeNudge) || 0;
-            const expectedContentAtOcr = res.seconds + fixedNudge;
-            if (expectedContentAtOcr >= 0) {
-              const contentSec = Number(contentState.currentTime) || 0;
-              const diff = Math.abs(expectedContentAtOcr - contentSec);
-              if (diff >= 1.2) {
-                resyncCount++;
+            const lockedTimerAtCap = frame.streamerTimeAtCapture + (Number(currentSession.targetOffsetSeconds) || 0) - fixedNudge;
+            const timerMismatch = Math.abs((res.seconds + 0.3) - lockedTimerAtCap);
+            if (timerMismatch >= 2.0) {
+              mismatchStreak += 1;
+              if (mismatchStreak >= 2) {
+                mismatchStreak = 0;
+                resyncCount += 1;
                 lastResyncMs = Date.now();
                 setOcrStatusFeedback(`🔄自動再同期(${res.formatted})`);
                 if (ui['wps-manual-timer']) ui['wps-manual-timer'].value = res.formatted;
                 safeSendMessage({
                   type: 'master:syncToTimerSeconds',
                   seconds: res.seconds,
+                  capturedAtMs: frame.capturedAtMs,
+                  streamerTimeAtCapture: frame.streamerTimeAtCapture,
+                  fromOcr: true,
                   ocrNormalizedRect: normRect
                 });
               }
+            } else {
+              mismatchStreak = 0;
             }
           }
         }
       } finally {
         isVerifyTickRunning = false;
       }
-    }, 700);
+    }, 800);
   }
 
-  function startOcrZeroWaitPolling(normRect, initialSeenZero = false) {
+  function startOcrZeroWaitPolling(normRect, initialSeenZero = false, initialPendingPositiveSec = null, autoFromWatcher = false) {
     stopNextEpisodeOcrWatcher();
     stopOcrZeroWaitPolling();
     setOcrStatusFeedback('⏳00:00待機中(開始で自動再生)');
 
     let seenZero = Boolean(initialSeenZero);
     let inNegativeCountdown = false;
-    let pendingPositiveSec = null;
-    let prevPollSec = null;
+    let pendingPositiveSec = typeof initialPendingPositiveSec === 'number' ? initialPendingPositiveSec : null;
+    let prevPollSec = typeof initialPendingPositiveSec === 'number' ? initialPendingPositiveSec : null;
     let isTickRunning = false;
 
-    const triggerAutoStart = (res) => {
+    const triggerAutoStart = (res, frame) => {
       stopOcrZeroWaitPolling();
       setOcrStatusFeedback(`▶開始検知(${res.formatted}) 自動同期!`);
       if (ui['wps-manual-timer']) ui['wps-manual-timer'].value = res.formatted;
       safeSendMessage({
         type: 'master:startFromOcrTrigger',
         seconds: res.seconds,
+        capturedAtMs: frame.capturedAtMs,
+        streamerTimeAtCapture: frame.streamerTimeAtCapture,
         ocrNormalizedRect: normRect
       });
-      // Monitor for ~6.5s after start to catch any countdown false-start or 00:00:01 drift and auto-resync
+      // Monitor for ~6.5s after start to revert if countdown restarted or streamer timer actually jumped
       startPostStartOcrVerification(normRect);
     };
 
-    // Tell background to pause Content video at 0:00 and wait for countdown start
+    // Tell background to enter zero-wait state (and park Content at 0:00 unless still on previous episode's end screen)
     safeSendMessage({
       type: 'master:armZeroTimerWait',
+      autoFromWatcher: Boolean(autoFromWatcher),
       ocrNormalizedRect: normRect
     });
 
@@ -1537,13 +1673,12 @@
           stopOcrZeroWaitPolling();
           return;
         }
-        const dataUrl = await grabCroppedTimerDataUrl(normRect);
-        if (!dataUrl) return;
+        const frame = await grabCroppedTimerFrame(normRect);
+        if (!frame || !frame.dataUrl) return;
 
-        const res = await window.WatchPartyOCR.recognizeTimerFromDataUrl(dataUrl);
+        const res = await window.WatchPartyOCR.recognizeTimerFromDataUrl(frame.dataUrl);
         if (res && res.ok) {
           if (res.isNegative || res.seconds < 0) {
-            // Explicit negative countdown (e.g. 00:00:-03, 00:00:-02, -00:00:01): stay paused at 0:00!
             seenZero = true;
             inNegativeCountdown = true;
             pendingPositiveSec = null;
@@ -1563,6 +1698,15 @@
             return;
           }
 
+          // Reject single-frame glitch jumps back to previous episode time (>= 60s)
+          if (pendingPositiveSec !== null && res.seconds >= 60) {
+            pendingPositiveSec = null;
+            seenZero = false;
+            prevPollSec = res.seconds;
+            setOcrStatusFeedback('⏳00:00待機中(開始で自動再生)');
+            return;
+          }
+
           // Positive seconds (>= 1)
           const jumpedFromPreviousEpisode =
             prevPollSec !== null && prevPollSec >= 60 && res.seconds >= 1 && res.seconds <= 30;
@@ -1575,24 +1719,22 @@
               pendingPositiveSec === null &&
               !(inNegativeCountdown && prevPollSec !== null && prevPollSec <= -2)
             ) {
-              triggerAutoStart(res);
+              triggerAutoStart(res, frame);
               return;
             }
 
-            // Case 2: Jumped to >= 2s (or 1s right after -2s): verify counting UP vs counting DOWN (in case '-' was missed!)
+            // Case 2: Jumped to >= 2s (or handed off from next-episode watcher): confirm counting UP vs counting DOWN
             if (pendingPositiveSec === null) {
               pendingPositiveSec = res.seconds;
               if (res.seconds >= 2 && res.seconds <= 10) {
                 setOcrStatusFeedback(`⏳進行方向を確認中(${res.formatted})`);
               }
             } else if (res.seconds < pendingPositiveSec) {
-              // Numbers are DECREASING (e.g. 00:00:03 -> 00:00:02) => this is a negative countdown with missed '-'!
               inNegativeCountdown = true;
               pendingPositiveSec = res.seconds;
               setOcrStatusFeedback(`⏳カウントダウン検知(-${res.formatted})`);
             } else if (res.seconds > pendingPositiveSec && res.seconds - pendingPositiveSec <= 5) {
-              // Confirmed counting UP (e.g. 2 -> 3 or 1 -> 2)! Start immediately!
-              triggerAutoStart(res);
+              triggerAutoStart(res, frame);
               return;
             }
           }
@@ -1602,12 +1744,13 @@
       } finally {
         isTickRunning = false;
       }
-    }, 350);
+    }, 200);
   }
 
   function startNextEpisodeOcrWatcher(normRect) {
     if (nextEpisodeWatchTimer || ocrWaitPollTimer || !normRect) return;
     lastAutoWatchedOcrSec = null;
+    setOcrStatusFeedback('⏳次話タイマー待機中');
     nextEpisodeWatchTimer = setInterval(async () => {
       if (isAutoWatchTickRunning) return;
       isAutoWatchTickRunning = true;
@@ -1627,28 +1770,20 @@
           return;
         }
 
-        const dataUrl = await grabCroppedTimerDataUrl(normRect);
-        if (!dataUrl) return;
-        const res = await window.WatchPartyOCR.recognizeTimerFromDataUrl(dataUrl);
+        const frame = await grabCroppedTimerFrame(normRect);
+        if (!frame || !frame.dataUrl) return;
+        const res = await window.WatchPartyOCR.recognizeTimerFromDataUrl(frame.dataUrl);
         if (!res || !res.ok) return;
 
         if (res.isNegative || res.seconds <= 0) {
           // Timer reset to 00:00:00 or negative countdown detected automatically! Transition immediately to fast zero-wait polling.
-          startOcrZeroWaitPolling(normRect, true);
+          startOcrZeroWaitPolling(normRect, true, null, true);
           return;
         }
 
         if (lastAutoWatchedOcrSec !== null && lastAutoWatchedOcrSec >= 60 && res.seconds >= 1 && res.seconds <= 30) {
-          // Missed the brief 00:00:00 frame and jumped straight from previous episode timer to 00:00:01..00:00:30
-          stopNextEpisodeOcrWatcher();
-          setOcrStatusFeedback(`▶次話開始検知(${res.formatted}) 自動同期!`);
-          if (ui['wps-manual-timer']) ui['wps-manual-timer'].value = res.formatted;
-          safeSendMessage({
-            type: 'master:startFromOcrTrigger',
-            seconds: res.seconds,
-            ocrNormalizedRect: normRect
-          });
-          startPostStartOcrVerification(normRect);
+          // Missed the brief 00:00:00 frame: hand off to fast zero-wait polling to verify upward progression before starting
+          startOcrZeroWaitPolling(normRect, true, res.seconds, true);
           return;
         }
 
@@ -1656,15 +1791,15 @@
       } finally {
         isAutoWatchTickRunning = false;
       }
-    }, 900);
+    }, 800);
   }
 
   async function captureAndRecognizeTimer(normRect) {
     stopOcrZeroWaitPolling();
     setOcrStatusFeedback('🔍解析中...');
 
-    const dataUrl = await grabCroppedTimerDataUrl(normRect);
-    if (!dataUrl) {
+    const frame = await grabCroppedTimerFrame(normRect);
+    if (!frame || !frame.dataUrl) {
       if (lastOcrCaptureError === 'TAB_NOT_ACTIVE') {
         setOcrStatusFeedback('⚠配信タブを表示して再試行');
       } else {
@@ -1674,11 +1809,11 @@
     }
 
     if (ui['wps-ocr-preview']) {
-      ui['wps-ocr-preview'].src = dataUrl;
+      ui['wps-ocr-preview'].src = frame.dataUrl;
       ui['wps-ocr-preview'].classList.remove('wps-hidden');
     }
 
-    const res = await window.WatchPartyOCR.recognizeTimerFromDataUrl(dataUrl);
+    const res = await window.WatchPartyOCR.recognizeTimerFromDataUrl(frame.dataUrl);
     if (res.ok) {
       if (ui['wps-manual-timer']) ui['wps-manual-timer'].value = res.formatted;
 
@@ -1687,11 +1822,14 @@
         // Pause Content at 0:00 and automatically start Content when timer begins positive counting!
         startOcrZeroWaitPolling(normRect, true);
       } else {
-        // Timer is already > 0: sync immediately!
+        // Timer is already > 0: sync immediately using exact post-capture frame timestamp & streamer video position!
         setOcrStatusFeedback(`✓${res.formatted}同期!`);
         safeSendMessage({
           type: 'master:syncToTimerSeconds',
           seconds: res.seconds,
+          capturedAtMs: frame.capturedAtMs,
+          streamerTimeAtCapture: frame.streamerTimeAtCapture,
+          fromOcr: true,
           ocrNormalizedRect: normRect
         });
       }
@@ -1839,10 +1977,12 @@
   let ytChatLastHealthCheckMs = 0;
   let ytChatExpandAttemptedUrl = '';
   let ytChatLastSentStatus = '';
+  let ytChatLastInputStateKey = '';
 
   let chatOverlayRenderedIds = new Set();
   let chatOverlayAutoScroll = true;
   let chatOverlayFontSize = 13;
+  let chatSendFeedbackTimer = null;
 
   function isSafeHttpsUrl(url) {
     return typeof url === 'string' && /^https:\/\//i.test(url.trim());
@@ -2000,6 +2140,182 @@
     return false;
   }
 
+  function inspectYoutubeChatInputState(chatDoc, chatFrame) {
+    try {
+      const frameSrc = (chatFrame && (chatFrame.getAttribute('src') || chatFrame.src)) || '';
+      if (
+        frameSrc.includes('live_chat_replay') ||
+        (chatDoc && chatDoc.querySelector('yt-live-chat-replay-panel-renderer'))
+      ) {
+        return {
+          canSend: false,
+          sendHint: 'アーカイブ（チャットリプレイ）では入力できません'
+        };
+      }
+      if (!chatDoc) {
+        return {
+          canSend: false,
+          sendHint: 'YouTubeライブチャットを読み込み中...'
+        };
+      }
+      const inputEl = chatDoc.querySelector('yt-live-chat-text-input-field-renderer #input[contenteditable]');
+      if (inputEl) {
+        const panel = inputEl.closest('yt-live-chat-message-input-renderer');
+        const panelStyle =
+          panel && chatDoc.defaultView ? chatDoc.defaultView.getComputedStyle(panel) : null;
+        if (!panelStyle || (panelStyle.display !== 'none' && panelStyle.visibility !== 'hidden')) {
+          return { canSend: true, sendHint: '' };
+        }
+      }
+      const restrictedEl = chatDoc.querySelector(
+        'yt-live-chat-restricted-participation-renderer #message, yt-live-chat-restricted-participation-renderer'
+      );
+      if (restrictedEl) {
+        const reason = (restrictedEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+        return {
+          canSend: false,
+          sendHint: reason || '現在チャットへの参加が制限されています'
+        };
+      }
+    } catch (_) {}
+    return {
+      canSend: false,
+      sendHint: 'YouTubeにログインしているか、チャット入力が有効か確認してください'
+    };
+  }
+
+  function submitYoutubeChatMessage(text, sendResponse) {
+    const cleanText = typeof text === 'string' ? text.replace(/\r?\n/g, ' ').trim() : '';
+    if (!cleanText) {
+      sendResponse({ ok: false, error: 'メッセージを入力してください。' });
+      return;
+    }
+    const chatFrame =
+      document.querySelector('iframe#chatframe') ||
+      document.querySelector('ytd-live-chat-frame iframe');
+    let chatDoc = null;
+    try {
+      chatDoc = chatFrame ? chatFrame.contentDocument : null;
+    } catch (_) {
+      chatDoc = null;
+    }
+    const inputState = inspectYoutubeChatInputState(chatDoc, chatFrame);
+    const inputEl = chatDoc
+      ? chatDoc.querySelector('yt-live-chat-text-input-field-renderer #input[contenteditable]')
+      : null;
+
+    if (!inputState.canSend || !inputEl) {
+      sendResponse({
+        ok: false,
+        error: inputState.sendHint || '現在YouTube側でチャット入力欄が見つかりません。'
+      });
+      return;
+    }
+
+    try {
+      const view = chatDoc.defaultView || window;
+      inputEl.focus();
+      inputEl.textContent = cleanText;
+      try {
+        const sel = view.getSelection && view.getSelection();
+        if (sel && chatDoc.createRange) {
+          const range = chatDoc.createRange();
+          range.selectNodeContents(inputEl);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      } catch (_) {}
+
+      try {
+        inputEl.dispatchEvent(
+          new view.InputEvent('input', {
+            bubbles: true,
+            composed: true,
+            inputType: 'insertText',
+            data: cleanText
+          })
+        );
+      } catch (_) {
+        inputEl.dispatchEvent(new view.Event('input', { bubbles: true, composed: true }));
+      }
+      inputEl.dispatchEvent(new view.Event('change', { bubbles: true }));
+
+      setTimeout(() => {
+        try {
+          const sendBtn = chatDoc.querySelector(
+            'yt-live-chat-message-input-renderer #send-button button, #send-button yt-button-shape button, #send-button button'
+          );
+          const isBtnDisabled =
+            !sendBtn ||
+            sendBtn.disabled ||
+            sendBtn.getAttribute('aria-disabled') === 'true';
+
+          if (!isBtnDisabled) {
+            sendBtn.click();
+          } else {
+            inputEl.dispatchEvent(
+              new view.KeyboardEvent('keydown', {
+                key: 'Enter',
+                code: 'Enter',
+                keyCode: 13,
+                which: 13,
+                bubbles: true,
+                cancelable: true
+              })
+            );
+          }
+
+          setTimeout(() => {
+            try {
+              const remaining = (inputEl.textContent || '').trim();
+              if (!remaining) {
+                sendResponse({ ok: true });
+                return;
+              }
+              const errEl = chatDoc.querySelector(
+                'yt-live-chat-message-input-renderer #message-error, yt-live-chat-error-message-renderer'
+              );
+              const errTxt = errEl ? (errEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+              if (errTxt) {
+                sendResponse({ ok: false, error: errTxt.slice(0, 80) });
+                return;
+              }
+              // Second fallback: Enter key inside input field
+              inputEl.dispatchEvent(
+                new view.KeyboardEvent('keydown', {
+                  key: 'Enter',
+                  code: 'Enter',
+                  keyCode: 13,
+                  which: 13,
+                  bubbles: true,
+                  cancelable: true
+                })
+              );
+              setTimeout(() => {
+                const stillRemaining = (inputEl.textContent || '').trim();
+                if (!stillRemaining) {
+                  sendResponse({ ok: true });
+                } else {
+                  sendResponse({
+                    ok: false,
+                    error: '送信できませんでした（低速モード中または文字数制限を確認してください）'
+                  });
+                }
+              }, 160);
+            } catch (_) {
+              sendResponse({ ok: false, error: '送信後の状態確認に失敗しました。' });
+            }
+          }, 220);
+        } catch (_) {
+          sendResponse({ ok: false, error: '送信ボタンの操作に失敗しました。' });
+        }
+      }, 45);
+    } catch (_) {
+      sendResponse({ ok: false, error: 'チャット欄への入力に失敗しました。' });
+    }
+  }
+
   function stopYoutubeChatObserver() {
     if (ytChatObserver) {
       try {
@@ -2017,6 +2333,7 @@
     ytChatPendingReset = false;
     ytChatSentIds.clear();
     ytChatLastSentStatus = '';
+    ytChatLastInputStateKey = '';
   }
 
   function flushYoutubeChatBatch() {
@@ -2054,12 +2371,19 @@
 
     if (batch.length > 0 || doReset) {
       ytChatLastSentStatus = batch.length > 0 ? 'ok' : 'waiting';
+      const chatFrame =
+        document.querySelector('iframe#chatframe') ||
+        document.querySelector('ytd-live-chat-frame iframe');
+      const inputState = inspectYoutubeChatInputState(ytChatObservedDoc, chatFrame);
+      ytChatLastInputStateKey = `${inputState.canSend}:${inputState.sendHint}`;
       safeSendMessage({
         type: 'chatOverlay:messages',
         messages: batch,
         reset: doReset,
         status: batch.length > 0 ? 'ok' : 'waiting',
-        statusText: batch.length > 0 ? '' : 'コメントを待機しています...'
+        statusText: batch.length > 0 ? '' : 'コメントを待機しています...',
+        canSend: inputState.canSend,
+        sendHint: inputState.sendHint
       });
     }
 
@@ -2077,17 +2401,22 @@
     }
   }
 
-  function sendYoutubeChatStatus(status, statusText) {
-    const key = `${status}:${statusText}`;
+  function sendYoutubeChatStatus(status, statusText, inputState = null) {
+    const key = `${status}:${statusText}:${inputState ? `${inputState.canSend}:${inputState.sendHint}` : ''}`;
     if (ytChatLastSentStatus === key) return;
     ytChatLastSentStatus = key;
-    safeSendMessage({
+    const payload = {
       type: 'chatOverlay:messages',
       messages: [],
       reset: false,
       status,
       statusText
-    });
+    };
+    if (inputState) {
+      payload.canSend = inputState.canSend;
+      payload.sendHint = inputState.sendHint;
+    }
+    safeSendMessage(payload);
   }
 
   function ensureYoutubeChatObserver(forceSnapshot = false) {
@@ -2100,26 +2429,48 @@
       return;
     }
     if (detectPlatform() !== 'youtube') {
-      sendYoutubeChatStatus('unavailable', 'YouTubeの配信タブが設定されている場合のみコメントを表示できます。');
-      return;
-    }
-
-    // Fast path: already observing a live connected #items container and no forced snapshot requested
-    if (!forceSnapshot && ytChatObserver && ytChatObservedItemsEl && ytChatObservedItemsEl.isConnected) {
+      sendYoutubeChatStatus('unavailable', 'YouTubeの配信タブが設定されている場合のみコメントを表示できます。', {
+        canSend: false,
+        sendHint: 'YouTubeの配信タブでのみ送信できます'
+      });
       return;
     }
 
     const chatFrame =
       document.querySelector('iframe#chatframe') ||
       document.querySelector('ytd-live-chat-frame iframe');
+
+    // Fast path: already observing a live connected #items container and no forced snapshot requested
+    if (!forceSnapshot && ytChatObserver && ytChatObservedItemsEl && ytChatObservedItemsEl.isConnected) {
+      const curState = inspectYoutubeChatInputState(ytChatObservedDoc, chatFrame);
+      const stateKey = `${curState.canSend}:${curState.sendHint}`;
+      if (stateKey !== ytChatLastInputStateKey) {
+        ytChatLastInputStateKey = stateKey;
+        safeSendMessage({
+          type: 'chatOverlay:messages',
+          messages: [],
+          reset: false,
+          status: 'ok',
+          statusText: '',
+          canSend: curState.canSend,
+          sendHint: curState.sendHint
+        });
+      }
+      return;
+    }
+
     if (!chatFrame) {
       const expanded = tryExpandYoutubeChatIfCollapsed();
       if (expanded) {
-        sendYoutubeChatStatus('loading', 'YouTubeのチャット欄を開いています...');
+        sendYoutubeChatStatus('loading', 'YouTubeのチャット欄を開いています...', {
+          canSend: false,
+          sendHint: 'YouTubeのチャット欄を開いています...'
+        });
       } else {
         sendYoutubeChatStatus(
           'unavailable',
-          'YouTubeのライブチャットが見つかりません。\n（ライブ配信／チャットリプレイ対応動画でチャット欄が開いているか確認してください）'
+          'YouTubeのライブチャットが見つかりません。\n（ライブ配信／チャットリプレイ対応動画でチャット欄が開いているか確認してください）',
+          { canSend: false, sendHint: 'チャット欄が開いていません' }
         );
       }
       return;
@@ -2132,7 +2483,10 @@
       chatDoc = null;
     }
     if (!chatDoc) {
-      sendYoutubeChatStatus('loading', 'YouTubeライブチャットを読み込み中...');
+      sendYoutubeChatStatus('loading', 'YouTubeライブチャットを読み込み中...', {
+        canSend: false,
+        sendHint: 'チャットを読み込み中...'
+      });
       return;
     }
 
@@ -2142,7 +2496,10 @@
       if (frameHost && frameHost.hasAttribute('collapsed')) {
         tryExpandYoutubeChatIfCollapsed();
       }
-      sendYoutubeChatStatus('loading', 'YouTubeライブチャットの準備を待っています...');
+      sendYoutubeChatStatus('loading', 'YouTubeライブチャットの準備を待っています...', {
+        canSend: false,
+        sendHint: 'チャットの準備を待っています...'
+      });
       return;
     }
 
@@ -2211,13 +2568,17 @@
           snapshot.push(parsed);
         }
       }
+      const inputState = inspectYoutubeChatInputState(chatDoc, chatFrame);
+      ytChatLastInputStateKey = `${inputState.canSend}:${inputState.sendHint}`;
       ytChatLastSentStatus = snapshot.length > 0 ? 'ok' : 'waiting';
       safeSendMessage({
         type: 'chatOverlay:messages',
         messages: snapshot,
         reset: true,
         status: snapshot.length > 0 ? 'ok' : 'waiting',
-        statusText: snapshot.length > 0 ? '' : 'コメントを待機しています...'
+        statusText: snapshot.length > 0 ? '' : 'コメントを待機しています...',
+        canSend: inputState.canSend,
+        sendHint: inputState.sendHint
       });
     }
   }
@@ -2351,8 +2712,50 @@
     return item;
   }
 
+  function updateChatOverlayInputAvailability(canSend, sendHint) {
+    const input = ui['wps-chat-input'];
+    const btn = ui['wps-btn-chat-send'];
+    if (!input || !btn) return;
+    if (canSend) {
+      input.disabled = false;
+      btn.disabled = false;
+      input.placeholder = 'ライブチャットを入力... (Enterで送信)';
+    } else {
+      input.disabled = true;
+      btn.disabled = true;
+      input.placeholder = sendHint || '現在チャット入力できません';
+    }
+  }
+
+  function showChatSendFeedback(text, isError = false) {
+    const fb = ui['wps-chat-input-feedback'];
+    if (!fb) return;
+    if (chatSendFeedbackTimer) {
+      clearTimeout(chatSendFeedbackTimer);
+      chatSendFeedbackTimer = null;
+    }
+    if (!text) {
+      fb.textContent = '';
+      fb.classList.add('wps-hidden');
+      fb.classList.remove('is-error', 'is-ok');
+      return;
+    }
+    fb.textContent = text;
+    fb.classList.remove('wps-hidden');
+    fb.classList.toggle('is-error', Boolean(isError));
+    fb.classList.toggle('is-ok', !isError);
+    chatSendFeedbackTimer = setTimeout(() => {
+      chatSendFeedbackTimer = null;
+      fb.classList.add('wps-hidden');
+      fb.textContent = '';
+    }, isError ? 4000 : 2000);
+  }
+
   function renderIncomingChatOverlay(payload) {
     if (myRole !== 'content' || !ui['wps-chat-overlay-list']) return;
+    if (typeof payload.canSend === 'boolean') {
+      updateChatOverlayInputAvailability(payload.canSend, payload.sendHint || '');
+    }
     const list = ui['wps-chat-overlay-list'];
     const wasNearBottom =
       chatOverlayAutoScroll || list.scrollHeight - list.scrollTop - list.clientHeight < 48;
@@ -2931,6 +3334,64 @@
       });
     }
 
+    let isSendingChat = false;
+    const submitChatFromOverlay = () => {
+      const input = ui['wps-chat-input'];
+      const btn = ui['wps-btn-chat-send'];
+      if (!input || !btn || input.disabled || isSendingChat) return;
+      const text = (input.value || '').replace(/\r?\n/g, ' ').trim();
+      if (!text) {
+        showChatSendFeedback('メッセージを入力してください', true);
+        return;
+      }
+      isSendingChat = true;
+      btn.disabled = true;
+      safeSendMessage({ type: 'chatOverlay:sendMessage', text }, (res) => {
+        isSendingChat = false;
+        btn.disabled = Boolean(input.disabled);
+        if (res && res.ok) {
+          input.value = '';
+          showChatSendFeedback('✓ 送信しました', false);
+          if (ui['wps-chat-overlay-list']) {
+            ui['wps-chat-overlay-list'].scrollTop = ui['wps-chat-overlay-list'].scrollHeight;
+            chatOverlayAutoScroll = true;
+            if (ui['wps-chat-jump-bottom']) ui['wps-chat-jump-bottom'].classList.add('wps-hidden');
+          }
+        } else {
+          showChatSendFeedback((res && res.error) || '送信できませんでした', true);
+        }
+      });
+    };
+
+    if (ui['wps-btn-chat-send']) {
+      ui['wps-btn-chat-send'].addEventListener('click', submitChatFromOverlay);
+    }
+    if (ui['wps-chat-input']) {
+      ui['wps-chat-input'].addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          submitChatFromOverlay();
+        } else if (e.key === 'Escape') {
+          ui['wps-chat-input'].blur();
+        }
+      });
+      ui['wps-chat-input'].addEventListener('keyup', (e) => e.stopPropagation());
+      ui['wps-chat-input'].addEventListener('keypress', (e) => e.stopPropagation());
+    }
+
+    const rootEl = ui['wps-root-container'];
+    if (rootEl) {
+      const stopInputKeyPropagation = (e) => {
+        if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable)) {
+          e.stopPropagation();
+        }
+      };
+      rootEl.addEventListener('keydown', stopInputKeyPropagation);
+      rootEl.addEventListener('keyup', stopInputKeyPropagation);
+      rootEl.addEventListener('keypress', stopInputKeyPropagation);
+    }
+
     // Manual Timer Sync
     ui['wps-btn-manual-sync'].addEventListener('click', () => {
       const parsed = window.WatchPartyOCR.parseTimestampToSeconds(ui['wps-manual-timer'].value.trim());
@@ -3298,6 +3759,10 @@
     window.addEventListener('keydown', (e) => {
       if (!isExtensionContextValid()) return;
       if (!currentSession || !currentSession.extensionEnabled) return;
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) {
+        return;
+      }
       if (e.altKey && e.code === 'ArrowLeft') {
         e.preventDefault();
         safeSendMessage({ type: 'master:nudge', delta: -0.2 });
@@ -3414,6 +3879,9 @@
     if (ui['wps-chat-overlay']) {
       if (myRole === 'content' && sess.chatOverlayActive) {
         ui['wps-chat-overlay'].classList.remove('wps-hidden');
+        if (sess.streamer && sess.streamer.platform && !isStreamerYoutube) {
+          updateChatOverlayInputAvailability(false, 'YouTubeの配信タブでのみ送信できます');
+        }
       } else {
         ui['wps-chat-overlay'].classList.add('wps-hidden');
       }
@@ -3458,7 +3926,7 @@
       }
       if (sess.episodeChangedNotice) {
         ui['wps-time-readout'].textContent =
-          `📺 次の話へ切替検知！0:00で待機中 (配信タイマー0リセット→開始で自動再生)`;
+          `📺 1話終了／次話切替検知 — 配信再生のまま次話タイマー待機中`;
       } else {
         ui['wps-time-readout'].textContent =
           `🎙配信 ${formatTime(s.currentTime, true)} | 🎬本編 ${formatTime(c.currentTime, true)} (誤差 ${drift >= 0 ? '+' : ''}${drift.toFixed(2)}s)`;
@@ -3550,8 +4018,8 @@
   }
 
   try {
-    chrome.runtime.onMessage.addListener((msg) => {
-      if (!isExtensionContextValid()) return;
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (!isExtensionContextValid()) return false;
       if (msg.type === 'player:command') {
         executePlayerCommand(msg.command);
       } else if (msg.type === 'session:update') {
@@ -3562,7 +4030,11 @@
         ensureYoutubeChatObserver(true);
       } else if (msg.type === 'chatOverlay:render') {
         renderIncomingChatOverlay(msg);
+      } else if (msg.type === 'chatOverlay:submitToYoutube') {
+        submitYoutubeChatMessage(msg.text, sendResponse);
+        return true;
       }
+      return false;
     });
   } catch (_) {}
 
@@ -3600,20 +4072,19 @@
     } catch (_) {}
   });
 
-  mainLoopInterval = setInterval(() => {
+  function sendVideoStateReportNow(nowMs = Date.now()) {
     if (!isExtensionContextValid()) {
       cleanupInstance();
       return;
     }
-    createFloatingHud();
-    syncRootMountToFullscreen();
     if (currentSession && currentSession.extensionEnabled === false) return;
-
+    lastStateReportSentMs = nowMs;
     const state = gatherLocalVideoState();
     safeSendMessage(
       {
         type: 'tab:reportState',
         state,
+        reportedAtMs: nowMs,
         claimedRole: myRole,
         savedOcrRect: savedOcrVideoRect
       },
@@ -3624,7 +4095,18 @@
         }
       }
     );
+  }
 
+  mainLoopInterval = setInterval(() => {
+    if (!isExtensionContextValid()) {
+      cleanupInstance();
+      return;
+    }
+    createFloatingHud();
+    syncRootMountToFullscreen();
+    if (currentSession && currentSession.extensionEnabled === false) return;
+
+    sendVideoStateReportNow(Date.now());
     captureAndSendOverlayFrameIfStreamer();
     tickYoutubeChatObserverIfStreamer();
   }, 150);
